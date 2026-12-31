@@ -83,7 +83,7 @@ export async function fillWaterBucket(bot) {
     const bucket = bot.inventory.items().find(i => i.name === 'bucket');
     if (!bucket) return false;
     await bot.equip(bucket, 'hand');
-    await bot.lookAt(water.position.offset(0.5, 0.5, 0.5), true);
+    await bot.lookAt(water.position.offset(0.5, 0.5, 0.5), false);
     bot.activateItem();
     bot.emit('botLog', 'Filled water bucket');
     return true;
