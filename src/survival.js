@@ -1,189 +1,159 @@
+import { Vec3 } from 'vec3';
 import {
   UP,
-  FOOD_REGEX,
+  countItems,
   findItems,
   getGearStatus,
-  hasFood,
+  isHazardBlock,
+  recordBotBlockEdit,
+  safeClearControl,
   sleep
 } from './utils.js';
-import { craftAvailable, smeltAvailable } from './crafting.js';
-import { fillWaterBucket, mineNextResource, pickupNearbyDrops } from './mining.js';
 
-export function installSurvival(bot, { collectBlock }) {
-  let clutching = false;
-  let gathering = false;
-  let lastClutch = 0;
+export function createSurvivalController(bot, { onStatus = () => {} } = {}) {
+  let clutchInProgress = false;
   let fallStartY = null;
+  let lastArmorCheckAt = 0;
+  let lastShieldCheckAt = 0;
 
-  bot.on('health', () => {
-    if (bot.health === 0) {
-      fallStartY = null;
-      bot.pathfinder?.setGoal(null);
-    }
-  });
+  // Configure autoEat so it NEVER clobbers the offhand shield (slot 45)
+  function configureAutoEat() {
+    try {
+      if (!bot.autoEat) return;
+      const opts = {
+        offhand: false,
+        priority: 'saturation',
+        minHunger: 15,
+        minHealth: 14,
+        strictErrors: false,
+        bannedFood: [
+          'rotten_flesh',
+          'spider_eye',
+          'poisonous_potato',
+          'pufferfish',
+          'chorus_fruit',
+          'suspicious_stew'
+        ]
+      };
+      if (typeof bot.autoEat.setOpts === 'function') {
+        bot.autoEat.setOpts(opts);
+      } else {
+        bot.autoEat.options = { ...(bot.autoEat.options || {}), ...opts };
+      }
+      bot.autoEat.enableAuto?.();
+    } catch {}
+  }
 
-  // Fixed MLG water clutch & lava extinguish on physicsTick
-  bot.on('physicsTick', async () => {
-    if (!bot.entity) return;
+  // MLG Water Bucket Clutch on falls > 4.5 blocks
+  async function tryMlgWaterClutch() {
+    if (clutchInProgress || !bot.entity) return;
+    const waterBucket = findItems(bot, 'water_bucket')[0];
+    if (!waterBucket) return;
 
     const pos = bot.entity.position;
-    const vy = bot.entity.velocity?.y ?? 0;
-
-    // Track fall height accurately from the apex of the fall
-    if (bot.entity.onGround || bot.entity.isInWater) {
-      fallStartY = null;
-    } else if (vy < -0.1) {
-      if (fallStartY === null || pos.y > fallStartY) {
-        fallStartY = pos.y;
-      }
-    }
-
-    if (clutching || Date.now() - lastClutch < 1500) return;
-
-    const bucket = findItems(bot, 'water_bucket')[0];
-    if (!bucket) return;
-
-    // Case A: Extinguish self if in lava
-    if (bot.entity.isInLava) {
-      await performWaterClutch(bot, bucket, pos, 1);
-      return;
-    }
-
-    // Case B: Falling from >= 3.0 blocks and approaching solid ground (1..3 blocks below)
-    if (bot.entity.isInWater || vy >= -0.45 || fallStartY === null) return;
-    const fallenSoFar = fallStartY - pos.y;
-    if (fallenSoFar < 3.0) return;
-
-    let distToGround = null;
+    // Look 1-4 blocks below feet for solid landing block
+    let landingBlock = null;
     for (let dy = 1; dy <= 4; dy++) {
       const b = bot.blockAt(pos.offset(0, -dy, 0));
       if (b && b.boundingBox === 'block') {
-        distToGround = dy;
+        landingBlock = b;
         break;
       }
-      if (b && b.name === 'water') {
-        // Already landing in water, no need to clutch
-        return;
+    }
+    if (!landingBlock) return;
+
+    clutchInProgress = true;
+    try {
+      await bot.equip(waterBucket, 'hand');
+      await bot.lookAt(landingBlock.position.offset(0.5, 1.0, 0.5), true);
+      bot.activateItem();
+      recordBotBlockEdit(bot, landingBlock.position.plus(UP));
+      onStatus('MLG water clutch!');
+
+      // Reclaim water bucket shortly after landing safely
+      setTimeout(async () => {
+        try {
+          const empty = findItems(bot, 'bucket')[0];
+          if (empty && bot.entity) {
+            await bot.equip(empty, 'hand');
+            await bot.lookAt(landingBlock.position.offset(0.5, 1.0, 0.5), true);
+            bot.activateItem();
+          }
+        } catch {} finally {
+          clutchInProgress = false;
+        }
+      }, 650);
+    } catch {
+      clutchInProgress = false;
+    }
+  }
+
+  // Physics-tick safety watcher: fall clutch + lava/fire escape
+  bot.on?.('physicsTick', () => {
+    if (!bot.entity) return;
+    const pos = bot.entity.position;
+
+    if (bot.entity.onGround || bot.entity.isInWater) {
+      fallStartY = null;
+    } else {
+      if (fallStartY === null) fallStartY = pos.y;
+      const fallen = fallStartY - pos.y;
+      if (fallen >= 4.5 && (bot.entity.velocity?.y ?? 0) < -0.45) {
+        tryMlgWaterClutch().catch(() => {});
       }
     }
-    if (distToGround === null || distToGround > 3) return;
 
-    await performWaterClutch(bot, bucket, pos, distToGround);
+    // Immediate lava/fire jump-out
+    const feetBlock = bot.blockAt(pos);
+    if (isHazardBlock(feetBlock)) {
+      bot.setControlState('jump', true);
+      bot.setControlState('sprint', true);
+      setTimeout(() => safeClearControl(bot, 'jump'), 200);
+    }
   });
 
-  async function performWaterClutch(botInstance, bucket, pos, distToGround) {
-    clutching = true;
-    lastClutch = Date.now();
-    try {
-      await botInstance.equip(bucket, 'hand');
-      // Straight down in Mineflayer is -Math.PI / 2 (positive is straight up!)
-      await botInstance.look(botInstance.entity.yaw, -Math.PI / 2, true);
-      const ground = botInstance.blockAt(pos.offset(0, -distToGround, 0));
-      if (ground && ground.boundingBox === 'block') {
-        await botInstance.placeBlock(ground, UP).catch(() => botInstance.activateItem());
-      } else {
-        botInstance.activateItem();
-      }
-      botInstance.emit('botLog', 'Executed MLG water clutch!');
-      await sleep(450);
+  async function maintainEquipment() {
+    const now = Date.now();
+    if (now - lastArmorCheckAt > 4000) {
+      lastArmorCheckAt = now;
+      try {
+        await bot.armorManager?.equipAll?.();
+      } catch {}
+    }
 
-      // Pick the water back up once safe
-      const emptyBucket = findItems(botInstance, 'bucket')[0];
-      if (emptyBucket) {
-        await botInstance.equip(emptyBucket, 'hand');
-        await botInstance.look(botInstance.entity.yaw, -Math.PI / 2, true);
-        const water = botInstance.findBlock({ matching: b => b.name === 'water', maxDistance: 4 });
-        if (water) {
-          await botInstance.lookAt(water.position.offset(0.5, 0.5, 0.5), true);
-          botInstance.activateItem();
+    // Keep shield in offhand (slot 45) whenever we own one and aren't currently eating
+    if (now - lastShieldCheckAt > 3000 && !bot.autoEat?.isEating) {
+      lastShieldCheckAt = now;
+      const offhand = bot.inventory?.slots?.[45];
+      if (offhand?.name !== 'shield') {
+        const shield = findItems(bot, 'shield')[0];
+        if (shield) {
+          await bot.equip(shield, 'off-hand').catch(() => {});
         }
       }
-    } catch (err) {
-      botInstance.emit('botLog', `Water clutch failed: ${err.message}`);
-    } finally {
-      fallStartY = null;
-      clutching = false;
-    }
-  }
-
-  bot.on('spawn', () => {
-    fallStartY = null;
-    try { bot.autoEat?.enableAuto?.(); } catch {}
-    bot.armorManager?.equipAll?.().catch(() => {});
-  });
-
-  async function equipOffhandShield() {
-    const offhand = bot.inventory?.slots?.[45];
-    if (offhand?.name === 'shield') return;
-    const shield = findItems(bot, 'shield')[0];
-    if (shield) {
-      await bot.equip(shield, 'off-hand').catch(() => {});
-    }
-  }
-
-  async function eatIfNeeded() {
-    if (!hasFood(bot)) return false;
-    if (bot.food >= 18 && bot.health >= 16) return false;
-    try {
-      if (bot.autoEat?.eat) {
-        await bot.autoEat.eat();
-        return true;
-      }
-      const food = findItems(bot, FOOD_REGEX)[0];
-      if (!food) return false;
-      await bot.equip(food, 'hand');
-      await bot.consume();
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async function gather({ shouldAbort = () => false, gearGoal = 'none' } = {}) {
-    if (gathering || !bot.entity || bot.health <= 0) return false;
-    gathering = true;
-    try {
-      await equipOffhandShield();
-      bot.armorManager?.equipAll?.().catch(() => {});
-
-      if (shouldAbort()) return false;
-
-      // 1. Always craft first so gathered logs/cobble/iron immediately turn into tools & armor
-      const crafted = await craftAvailable(bot);
-      if (crafted || shouldAbort()) return true;
-
-      // 2. Smelt raw iron or raw meat if we have a furnace and fuel
-      const smelted = await smeltAvailable(bot, shouldAbort);
-      if (smelted || shouldAbort()) return true;
-
-      // 3. Fill empty bucket with water if nearby
-      const filled = await fillWaterBucket(bot);
-      if (filled || shouldAbort()) return true;
-
-      // 4. Pick up any nearby dropped items first
-      await pickupNearbyDrops(bot, 6);
-      if (shouldAbort()) return false;
-
-      // 5. Mine / chop / hunt the next needed resource
-      return await mineNextResource(bot, { collectBlock, shouldAbort, gearGoal });
-    } catch (err) {
-      bot.emit('botLog', `Gather error: ${err.message}`);
-      return false;
-    } finally {
-      gathering = false;
     }
   }
 
   function getGearSummary() {
     const g = getGearStatus(bot);
-    return `HP ${Math.round(bot.health)}/20 | Food ${Math.round(bot.food)}/20 (${g.foodCount} items) | ${g.sword}, ${g.axe}, ${g.pick} | Armor:${g.armorPieces}/4 Shield:${g.hasShield ? 'Y' : 'N'} Water:${g.hasWater ? 'Y' : 'N'}`;
+    const parts = [
+      `Score ${g.gearScore}/100`,
+      `Wpn:${g.sword !== 'none' ? g.sword : g.axe}`,
+      `Pick:${g.pick}`,
+      `Armor:${g.armorPieces}/4`,
+      g.hasShield ? 'Shield:YES' : 'Shield:NO',
+      g.hasBoat ? 'Boat:YES' : 'Boat:NO',
+      g.hasWater ? 'MLG:YES' : 'MLG:NO',
+      `Food:${g.foodCount}(${g.cookedFood}ck)`,
+      `Blk:${g.blocksCount}`
+    ];
+    return parts.join(' | ');
   }
 
   return {
-    gather,
-    eatIfNeeded,
-    equipOffhandShield,
+    configureAutoEat,
+    maintainEquipment,
     getGearSummary,
-    get isClutching() { return clutching; }
+    getGearStatus: () => getGearStatus(bot)
   };
 }
