@@ -283,11 +283,12 @@ export function loadConfig(configUrl) {
     llm: {
       enabled: false,
       provider: 'groq',
-      model: 'llama-3.1-8b-instant',
+      model: 'llama-3.3-70b-versatile',
+      fallbackModel: 'llama-3.1-8b-instant',
       apiKey: '',
       baseUrl: '',
-      decisionIntervalMs: 10000,
-      timeoutMs: 3500,
+      decisionIntervalMs: 8000,
+      timeoutMs: 4000,
       enableTaunts: true,
       ...rawLlm
     }
