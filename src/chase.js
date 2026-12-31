@@ -296,7 +296,9 @@ export function installChase(bot, {
     const placed = bot._placedBlocks || new Set();
     const block = bot.findBlock({
       matching: b => {
-        if (!CLUE_BLOCKS.has(b.name)) return false;
+        // Mineflayer can invoke findBlock matchers with an unloaded/null block
+        // while scanning section boundaries. Ignore those entries safely.
+        if (!b?.position || !CLUE_BLOCKS.has(b.name)) return false;
         const k = posKey(b.position);
         return !placed.has(k) && !visitedClues.has(k);
       },
@@ -710,3 +712,4 @@ export function installChase(bot, {
     }
   };
 }
+
