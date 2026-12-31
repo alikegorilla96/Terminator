@@ -114,7 +114,7 @@ export function createBrain(llm = {}, { logger = console, onDecision = null, fet
   const state = new Map(cfg.models.map(m => [m, { coolUntil: 0, remReq: 100, remTok: 8000 }]));
 
   let decision = { strategy: 'GEAR_UP', target: null, gearGoal: 'stone', aggression: 'balanced', commitmentSeconds: 15, reason: 'Initial gear-up.', taunt: null, source: 'fallback', latencyMs: 0, updatedAt: 0 };
-  let lockUntil = 0, lastCallAt = 0, lastTauntAt = 0, inFlight = false;
+  let lockUntil = 0, lastCallAt = 0, lastTauntAt = 0, inFlight = false, lastError = '';
   let forcedTarget = null, forcedStrategy = null, forcedGoal = null;
   const mem = [];
 
@@ -154,18 +154,21 @@ export function createBrain(llm = {}, { logger = console, onDecision = null, fet
         if (Number.isFinite(remR) && remR >= 0) st.remReq = remR;
         if (Number.isFinite(remT) && remT >= 0) st.remTok = remT;
         if (!res.ok) {
+          lastError = `${model} HTTP ${res.status}`;
           const retry = Number(res.headers?.get?.('retry-after')) || 12;
           st.coolUntil = Date.now() + (res.status === 429 ? retry * 1000 + 300 : res.status === 404 ? 300000 : 25000);
           continue;
         }
         const data = await res.json();
         const parsed = parseBrainResponse(data?.choices?.[0]?.message?.content || '', (snapshot.runners || []).map(r => r.username));
-        if (parsed) return { parsed, modelUsed: model, latencyMs: Date.now() - started };
-      } catch {
+        if (parsed) { lastError = ''; return { parsed, modelUsed: model, latencyMs: Date.now() - started }; }
+        lastError = `${model} bad JSON`;
+      } catch (err) {
+        lastError = `${model} ${err?.name === 'AbortError' ? 'timeout' : (err?.message || 'error')}`;
         st.coolUntil = Date.now() + 20000;
       } finally { clearTimeout(t); }
     }
-    throw new Error('pool unavailable');
+    throw new Error(lastError || 'pool unavailable');
   }
 
   function maybeThink(snapshot, { urgent = false, preferSmart = false, onTaunt = null } = {}) {
@@ -205,8 +208,22 @@ export function createBrain(llm = {}, { logger = console, onDecision = null, fet
     return decision;
   }
 
+  async function testNow(snapshot) {
+    if (!cfg.ready) return { ok: false, message: 'Groq OFF (set llm.enabled:true & llm.apiKey in config.json)' };
+    try {
+      const { parsed, modelUsed, latencyMs } = await callPool(snapshot, false);
+      const next = applyOverrides(parsed);
+      decision = { ...next, source: `groq:${modelUsed}`, latencyMs, updatedAt: Date.now() };
+      lockUntil = Date.now() + next.commitmentSeconds * 1000;
+      return { ok: true, message: `Groq OK (${modelUsed}, ${latencyMs}ms) | ${next.strategy} -> ${next.target || 'auto'} | ${next.reason}` };
+    } catch (err) {
+      return { ok: false, message: `Groq failed: ${err?.message || lastError || 'unavailable'}` };
+    }
+  }
+
   return {
     maybeThink,
+    testNow,
     recordMemory,
     setForcedTarget(u) { forcedTarget = u || null; forcedStrategy = null; forcedGoal = null; decision = applyOverrides(decision); lockUntil = Date.now() + 25000; },
     setForcedGearUp(g = 'iron') { forcedStrategy = 'GEAR_UP'; forcedGoal = VALID_GEAR_GOALS.has(g) ? g : 'iron'; decision = applyOverrides(decision); lockUntil = Date.now() + 30000; },
@@ -214,7 +231,9 @@ export function createBrain(llm = {}, { logger = console, onDecision = null, fet
     getSummary() {
       const m = cfg.models.find(x => decision.source.includes(x)) || cfg.model;
       const st = state.get(m);
-      return `${decision.source} (${decision.latencyMs || 0}ms${st && cfg.ready ? ` | rem:${st.remReq}` : ''}) | ${decision.strategy} -> ${decision.target || 'auto'} | ${decision.reason}`;
+      const tag = cfg.ready ? (decision.source.startsWith('groq:') ? `${decision.source} ${decision.latencyMs}ms` : `Groq READY (${cfg.model})`) : 'Groq OFF';
+      const errTxt = lastError ? ` | err:${lastError}` : '';
+      return `${tag}${st && cfg.ready ? ` rem:${st.remReq}` : ''}${errTxt} | ${decision.strategy} -> ${decision.target || 'auto'} | ${decision.reason}`;
     },
     get currentDecision() { return decision; },
     get isLlmReady() { return cfg.ready; }
