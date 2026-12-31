@@ -1,7 +1,7 @@
 {
   "name": "minecraft-manhunt-terminator",
-  "version": "4.0.0",
-  "description": "Pro Mineflayer 4.39.1 Manhunt Terminator bot (1v2 PvP, true sprint-swim, packet boat steering, sensory tracking, 2026 Groq LLM brain)",
+  "version": "4.1.0",
+  "description": "Mineflayer Manhunt hunter bot with 1v2 combat, packet-safe eating, reconnect cleanup, and a Groq strategic brain",
   "type": "module",
   "main": "index.js",
   "scripts": {
@@ -12,10 +12,8 @@
   "dependencies": {
     "mineflayer": "^4.39.1",
     "mineflayer-armor-manager": "^2.0.1",
-    "mineflayer-auto-eat": "^5.0.4",
     "mineflayer-collectblock": "^1.6.0",
     "mineflayer-pathfinder": "^2.4.5",
-    "mineflayer-pvp": "^1.3.2",
     "vec3": "^0.1.10"
   }
 }
