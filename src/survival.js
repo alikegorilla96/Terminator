@@ -1,23 +1,34 @@
-import { UP, findItems, getGearStatus, isHazardBlock, recordBotBlockEdit, safeClearControl } from './utils.js';
+import { COOKED_FOOD_REGEX, FOOD_REGEX, UP, bestItem, findItems, getGearStatus, isHazardBlock, recordBotBlockEdit, safeClearControl, sleep } from './utils.js';
 
 export function createSurvivalController(bot, { onStatus = () => {} } = {}) {
-  let alive = true, clutching = false, fallY = null, lastArmor = 0, lastShield = 0;
+  let alive = true, clutching = false, eating = false, fallY = null, lastArmor = 0, lastShield = 0, lastEat = 0;
 
-  function configureAutoEat() {
+  async function maybeEatSafely(force = false) {
+    if (!alive || eating || !bot.entity) return false;
+    const hp = bot.health ?? 20, food = bot.food ?? 20;
+    if (!force && food >= 16 && hp >= 15) return false;
+    if (food >= 20 && hp >= 18) return false;
+    if (Date.now() - lastEat < 2000) return false;
+
+    const foodItem = findItems(bot, COOKED_FOOD_REGEX)[0] || findItems(bot, FOOD_REGEX)[0];
+    if (!foodItem) return false;
+
+    eating = true;
+    lastEat = Date.now();
     try {
-      if (!bot.autoEat) return;
-      const opts = {
-        offhand: false, priority: 'saturation', minHunger: 15, minHealth: 14, strictErrors: false,
-        bannedFood: ['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish', 'chorus_fruit', 'suspicious_stew']
-      };
-      if (typeof bot.autoEat.setOpts === 'function') bot.autoEat.setOpts(opts);
-      else bot.autoEat.options = { ...(bot.autoEat.options || {}), ...opts };
-      bot.autoEat.enableAuto?.();
-    } catch {}
+      await bot.equip(foodItem, 'hand');
+      await Promise.race([bot.consume(), sleep(2600)]);
+      return true;
+    } catch {
+      try { bot.deactivateItem(); } catch {}
+      return false;
+    } finally {
+      eating = false;
+    }
   }
 
   async function tryMlg() {
-    if (!alive || clutching || !bot.entity) return;
+    if (!alive || clutching || eating || !bot.entity) return;
     const wb = findItems(bot, 'water_bucket')[0];
     if (!wb) return;
     let land = null;
@@ -29,14 +40,14 @@ export function createSurvivalController(bot, { onStatus = () => {} } = {}) {
     clutching = true;
     try {
       await bot.equip(wb, 'hand');
-      await bot.lookAt(land.position.offset(0.5, 1, 0.5), true);
+      await bot.lookAt(land.position.offset(0.5, 1, 0.5), false);
       bot.activateItem();
       recordBotBlockEdit(bot, land.position.plus(UP));
       onStatus('MLG water clutch!');
       setTimeout(async () => {
         try {
           const empty = alive && bot.entity && findItems(bot, 'bucket')[0];
-          if (empty) { await bot.equip(empty, 'hand'); await bot.lookAt(land.position.offset(0.5, 1, 0.5), true); bot.activateItem(); }
+          if (empty) { await bot.equip(empty, 'hand'); await bot.lookAt(land.position.offset(0.5, 1, 0.5), false); bot.activateItem(); }
         } catch {} finally { clutching = false; }
       }, 650);
     } catch { clutching = false; }
@@ -57,10 +68,10 @@ export function createSurvivalController(bot, { onStatus = () => {} } = {}) {
   });
 
   async function maintainEquipment() {
-    if (!alive || !bot.entity) return;
+    if (!alive || !bot.entity || eating) return;
     const now = Date.now();
-    if (now - lastArmor > 4000) { lastArmor = now; await bot.armorManager?.equipAll?.().catch(() => {}); }
-    if (now - lastShield > 3000 && !bot.autoEat?.isEating && bot.inventory?.slots?.[45]?.name !== 'shield') {
+    if (now - lastArmor > 5000) { lastArmor = now; await bot.armorManager?.equipAll?.().catch(() => {}); }
+    if (now - lastShield > 3500 && bot.inventory?.slots?.[45]?.name !== 'shield') {
       lastShield = now;
       const sh = findItems(bot, 'shield')[0];
       if (sh) await bot.equip(sh, 'off-hand').catch(() => {});
@@ -72,5 +83,5 @@ export function createSurvivalController(bot, { onStatus = () => {} } = {}) {
     return `Score ${g.gearScore}/100 | Wpn:${g.sword !== 'none' ? g.sword : g.axe} | Pick:${g.pick} | Armor:${g.armorPieces}/4 | Shld:${g.hasShield ? 'Y' : 'N'} | Boat:${g.hasBoat ? 'Y' : 'N'} | MLG:${g.hasWater ? 'Y' : 'N'} | Food:${g.foodCount}`;
   }
 
-  return { configureAutoEat, maintainEquipment, getGearSummary, destroy() { alive = false; } };
+  return { maybeEatSafely, maintainEquipment, getGearSummary, get isEating() { return eating; }, destroy() { alive = false; } };
 }
