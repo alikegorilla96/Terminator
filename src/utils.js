@@ -246,7 +246,7 @@ export async function placeItemNearBot(bot, itemName, timeoutMs = 4500) {
   let timer;
   try {
     await bot.equip(item, 'hand');
-    await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), true);
+    await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), false);
     await Promise.race([bot.placeBlock(ground, UP), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), timeoutMs); })]);
     recordBotBlockEdit(bot, targetPos);
     const placed = bot.blockAt(targetPos);
