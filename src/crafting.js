@@ -2,7 +2,7 @@ import pathfinderApi from 'mineflayer-pathfinder';
 import {
   FUEL_PRIORITY, LOG_TO_PLANKS, PLANK_NAMES, PLANK_TO_BOAT, RAW_MEAT_REGEX, WOOD_SPECIES,
   bestItem, countItems, equipBestToolForBlock, findItems, hasBoat, itemScore,
-  placeItemNearBot, recordBotBlockEdit, sleep
+  placeItemNearBot, recordBotBlockEdit, sleep, stopPathfinder
 } from './utils.js';
 
 const { GoalNear } = pathfinderApi.goals;
@@ -34,19 +34,19 @@ async function moveNear(bot, block, range = 3, ms = 6000) {
     await Promise.race([bot.pathfinder.goto(new GoalNear(block.position.x, block.position.y, block.position.z, range)), sleep(ms).then(() => { throw new Error('t'); })]);
     return bot.entity.position.distanceTo(block.position) <= range + 1.5;
   } catch {
-    bot.pathfinder?.setGoal(null);
+    stopPathfinder(bot);
     return bot.entity.position.distanceTo(block.position) <= 4.5;
   }
 }
 
 async function safeCraft(bot, recipe, count, tableArg, itemId, ms = 5500) {
+  if (bot.currentWindow && !tableArg) { try { bot.closeWindow(bot.currentWindow); } catch {} }
   const before = bot.inventory?.count?.(itemId) ?? 0;
   let t;
   try {
     await Promise.race([bot.craft(recipe, count, tableArg), new Promise((_, rej) => { t = setTimeout(() => rej(new Error('t')), ms); })]);
   } catch {
     if (bot.currentWindow) try { bot.closeWindow(bot.currentWindow); } catch {}
-    return false;
   } finally { clearTimeout(t); }
   return (bot.inventory?.count?.(itemId) ?? 0) > before;
 }
@@ -67,7 +67,6 @@ export async function craftAvailable(bot, { gearGoal = 'none' } = {}) {
   let crafted = false;
   const boatPlan = !hasBoat(bot) ? findCraftableBoatPlan(bot) : null;
 
-  // Convert logs -> planks (prefer single wood species if we need a boat)
   const planksNow = countItems(bot, i => PLANK_NAMES.has(i.name));
   const wantPlanks = !hasBoat(bot) ? 16 : 12;
   if (boatPlan?.logsToConvert > 0 || planksNow < wantPlanks) {
@@ -78,7 +77,11 @@ export async function craftAvailable(bot, { gearGoal = 'none' } = {}) {
       const r = def && bot.recipesFor(def.id, null, 1, null)?.[0];
       if (!r) continue;
       const need = Math.min(log.count, Math.max(1, Math.ceil((wantPlanks - planksNow) / 4)));
-      if (await safeCraft(bot, r, need, null, def.id, 4000)) { crafted = true; break; }
+      for (let i = 0; i < need; i++) {
+        if (await safeCraft(bot, r, 1, null, def.id, 3500)) crafted = true;
+        else break;
+      }
+      if (crafted) break;
     }
   }
 
@@ -126,7 +129,7 @@ export async function craftAvailable(bot, { gearGoal = 'none' } = {}) {
   }
 
   if (table && countItems(bot, 'crafting_table') === 0 && bot.canDigBlock(table)) {
-    try { await equipBestToolForBlock(bot, table); recordBotBlockEdit(bot, table.position); await Promise.race([bot.dig(table), sleep(2500)]); } catch {}
+    try { await equipBestToolForBlock(bot, table); recordBotBlockEdit(bot, table.position); await Promise.race([bot.dig(table, true), sleep(2500)]); } catch {}
   }
   return crafted;
 }
