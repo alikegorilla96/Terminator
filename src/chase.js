@@ -1,853 +1,370 @@
 import pathfinderApi from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
-import {
-  UP,
-  findBoatItem,
-  hasBoat,
-  isHazardBlock,
-  isRecentBotEdit,
-  safeClearControl,
-  sleep
-} from './utils.js';
+import { UP, findBoatItem, hasBoat, isHazardBlock, isRecentBotEdit, safeClearControl, sleep } from './utils.js';
 
 const { GoalNear, GoalFollow, GoalXZ } = pathfinderApi.goals;
 
-const PLAYER_CLUE_BLOCKS = new Set([
-  'crafting_table',
-  'furnace',
-  'lit_furnace',
-  'torch',
-  'wall_torch',
-  'cobblestone',
-  'nether_portal',
-  'oak_planks',
-  'spruce_planks',
-  'birch_planks',
-  'jungle_planks',
-  'acacia_planks',
-  'dark_oak_planks',
-  'cherry_planks',
-  'mangrove_planks',
-  'pale_oak_planks',
-  'end_portal',
-  'end_portal_frame'
+const CLUE_BLOCKS = new Set([
+  'crafting_table', 'furnace', 'lit_furnace', 'torch', 'wall_torch', 'cobblestone',
+  'nether_portal', 'end_portal', 'oak_planks', 'spruce_planks', 'birch_planks',
+  'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'cherry_planks', 'mangrove_planks', 'pale_oak_planks'
 ]);
+const VILLAGE_MARKERS = new Set(['hay_block', 'composter', 'bell', 'lectern', 'barrel', 'blast_furnace', 'smoker', 'loom', 'grindstone']);
+const SOUND_RX = /block\.(stone|wood|deepslate|gravel|dirt|sand|metal|chest|wooden_door|iron_door)\.(break|place|open|close)|entity\.player\.(hurt|swim|splash|attack)|block\.portal\.(trigger|travel)|item\.flintandsteel/;
 
-const VILLAGE_MARKER_BLOCKS = new Set([
-  'hay_block',
-  'composter',
-  'bell',
-  'lectern',
-  'barrel',
-  'blast_furnace',
-  'smoker',
-  'cartography_table',
-  'fletching_table',
-  'loom',
-  'grindstone'
-]);
-
-const SUSPICIOUS_SOUND_REGEX = /block\.(stone|wood|deepslate|gravel|dirt|sand|metal|chest|wooden_door|iron_door)\.(break|place|open|close)|entity\.player\.(hurt|swim|splash|attack)|block\.portal\.(trigger|travel)|item\.flintandsteel/;
-
-function isWaterBlock(block) {
-  return Boolean(block && (block.name === 'water' || block.name === 'flowing_water'));
-}
-
-function isSolidBlock(block) {
-  return Boolean(block && block.boundingBox === 'block' && !isWaterBlock(block));
-}
-
-function isAirLike(block) {
-  return !block || block.name === 'air' || block.name === 'cave_air' || block.name === 'void_air';
-}
-
-function isBoatEntity(entity) {
-  const n = (entity?.name || entity?.displayName || '').toLowerCase();
-  return n.includes('boat') || n.includes('raft');
-}
-
-function vectorToCompass(dx, dz) {
-  const len = Math.hypot(dx, dz);
-  if (len < 0.05) return null;
-  const angle = Math.atan2(dz, dx) * (180 / Math.PI); // 0=E, 90=S, -90=N, 180=W
-  const dirs = ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'];
-  const idx = Math.round(((angle + 360) % 360) / 45) % 8;
-  return dirs[idx];
-}
+const isWater = (b) => Boolean(b && (b.name === 'water' || b.name === 'flowing_water'));
+const isSolid = (b) => Boolean(b && b.boundingBox === 'block' && !isWater(b));
+const isAir = (b) => !b || b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air';
+const isBoatEnt = (e) => /boat|raft/i.test(e?.name || e?.displayName || '');
+const compass = (dx, dz) => Math.hypot(dx, dz) < 0.05 ? null : ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'][Math.round(((Math.atan2(dz, dx) * 180 / Math.PI) + 360) % 360 / 45) % 8];
 
 export function createChaseController(bot, config, { onStatus = () => {} } = {}) {
   const runnerNames = new Set(config.runners || []);
-  const runnerMemory = new Map();
-  let lastClue = null; // { pos, kind, at, priority }
-  let currentMode = 'IDLE';
+  const mem = new Map();
+  let alive = true, currentMode = 'IDLE', lastClue = null, lastClueScanAt = 0;
 
-  // Sprint-jump & rubberband awareness
-  let lastPosSample = null;
-  let lastPosSampleAt = 0;
-  let rubberbandCooldownUntil = 0;
-  let lastSprintJumpAt = 0;
+  let lastSamplePos = null, lastSampleAt = 0, rubberbandUntil = 0, lastJumpAt = 0;
+  let inSwim = false, submergedAt = 0, surfaceUntil = 0, waterStuckAt = 0, waterProgPos = null;
+  let boatTimer = null, boatMountedAt = 0, boatTarget = null, boatVel = new Vec3(0, 0, 0), lastBoatTryAt = 0, boatActive = false;
+  let portalUntil = 0, portalDimBefore = null;
+  let searchAngle = Math.random() * Math.PI * 2, searchStep = 0, searchGoal = null, searchGoalAt = 0;
 
-  // True 1.13+ sprint-swim state (fixes Mineflayer #4212 stale oxygenLevel)
-  let inManualSwim = false;
-  let submergedSince = 0;
-  let surfacingUntil = 0;
-  let waterStuckSince = 0;
-  let lastWaterProgressPos = null;
-
-  // Real #4222 boat packet controller state
-  let boatInterval = null;
-  let boatMountedAt = 0;
-  let boatTargetPos = null;
-  let boatVelocity = new Vec3(0, 0, 0);
-  let lastBoatAttemptAt = 0;
-  let boatActive = false;
-
-  // Portal transition lock (Java 1.21.11 survival portal delay = 4s)
-  let portalHoldUntil = 0;
-  let portalDimensionBefore = null;
-
-  // Frontier search spiral state
-  let searchAngle = Math.random() * Math.PI * 2;
-  let searchRadiusStep = 0;
-  let activeSearchGoal = null;
-  let activeSearchGoalAt = 0;
-
-  // --- Sensory Fusion Listeners ---
-
-  function recordClue(pos, kind, priority = 1) {
-    if (!pos || !bot.entity) return;
-    if (isRecentBotEdit(bot, pos, 5000)) return;
-    const dist = bot.entity.position.distanceTo(pos);
-    if (dist < 2.2 || dist > 96) return;
+  function recordClue(pos, kind, prio = 1) {
+    if (!alive || !pos || !bot.entity || isRecentBotEdit(bot, pos, 5000)) return;
+    const d = bot.entity.position.distanceTo(pos);
+    if (d < 2.5 || d > 88) return;
     const now = Date.now();
-    if (!lastClue || priority >= lastClue.priority || now - lastClue.at > 15000) {
-      lastClue = { pos: pos.clone(), kind, at: now, priority };
-    }
+    if (!lastClue || prio >= lastClue.prio || now - lastClue.at > 15000) lastClue = { pos: pos.clone(), kind, at: now, prio };
   }
 
-  // 1. Sound effect packet listener (coords are fixed-point / 8 in Java protocol)
   bot._client?.on?.('sound_effect', (pkt) => {
     try {
-      if (!bot.entity || !pkt) return;
-      const soundName = String(pkt.soundName || pkt.sound || '');
-      if (soundName && !SUSPICIOUS_SOUND_REGEX.test(soundName)) return;
-      if (typeof pkt.x !== 'number' || typeof pkt.y !== 'number' || typeof pkt.z !== 'number') return;
-      const pos = new Vec3(pkt.x / 8, pkt.y / 8, pkt.z / 8);
-      if (bot.entity.position.distanceTo(pos) < 2.8) return;
-      recordClue(pos, `sound:${soundName || 'activity'}`, 2);
+      if (!alive || !bot.entity || !pkt || typeof pkt.x !== 'number') return;
+      const name = String(pkt.soundName || pkt.sound || '');
+      if (name && !SOUND_RX.test(name)) return;
+      recordClue(new Vec3(pkt.x / 8, pkt.y / 8, pkt.z / 8), `sound:${name || 'act'}`, 2);
     } catch {}
   });
 
-  // 2. Live block-breaking progress listener
-  bot.on?.('blockBreakProgressObserved', (block, stage, entity) => {
-    try {
-      if (!block?.position || !bot.entity) return;
-      if (entity && entity.id === bot.entity.id) return;
-      recordClue(block.position, `mining:${block.name}`, 3);
-    } catch {}
+  bot.on?.('blockBreakProgressObserved', (b, _s, ent) => {
+    if (alive && b?.position && bot.entity && ent?.id !== bot.entity.id) recordClue(b.position, `mining:${b.name}`, 3);
   });
 
-  // 3. Block update listener (runner torches, crafting tables, bridges, portals)
-  bot.on?.('blockUpdate', (oldBlock, newBlock) => {
-    try {
-      if (!newBlock?.position || !bot.entity) return;
-      if (oldBlock && oldBlock.name === newBlock.name) return;
-      if (!PLAYER_CLUE_BLOCKS.has(newBlock.name)) return;
-      if (isRecentBotEdit(bot, newBlock.position, 5000)) return;
-      const prio = newBlock.name === 'nether_portal' ? 4 : 2;
-      recordClue(newBlock.position, `placed:${newBlock.name}`, prio);
-    } catch {}
+  bot.on?.('blockUpdate', (oldB, newB) => {
+    if (!alive || !newB?.position || !bot.entity || oldB?.name === newB.name) return;
+    if (CLUE_BLOCKS.has(newB.name)) recordClue(newB.position, `placed:${newB.name}`, newB.name === 'nether_portal' ? 4 : 2);
   });
 
-  // 4. Server passenger dismount listener (catches forced boat exits immediately)
   bot._client?.on?.('set_passengers', (pkt) => {
-    try {
-      if (!boatActive || !bot.entity || !pkt) return;
-      const passengers = Array.isArray(pkt.passengers) ? pkt.passengers : [];
-      if (bot.vehicle && pkt.entityId === bot.vehicle.id && !passengers.includes(bot.entity.id)) {
-        stopBoatLoop();
-      }
-    } catch {}
+    if (boatActive && bot.entity && bot.vehicle && pkt?.entityId === bot.vehicle.id) {
+      if (!Array.isArray(pkt.passengers) || !pkt.passengers.includes(bot.entity.id)) stopBoatLoop();
+    }
   });
 
-  // 5. Post-portal step-out on dimension change
   bot.on?.('spawn', () => {
     stopBoatLoop();
-    inManualSwim = false;
-    submergedSince = 0;
-    if (portalHoldUntil > 0 && portalDimensionBefore && bot.game?.dimension !== portalDimensionBefore) {
-      portalHoldUntil = 0;
-      portalDimensionBefore = null;
-      onStatus(`Portal crossed into ${bot.game?.dimension || 'new dimension'}!`);
-      // Step 2-3 blocks out of portal frame so we don't re-trigger it
+    inSwim = false;
+    submergedAt = 0;
+    if (portalUntil > 0 && portalDimBefore && bot.game?.dimension !== portalDimBefore) {
+      portalUntil = 0;
+      portalDimBefore = null;
+      onStatus(`Crossed into ${bot.game?.dimension || 'new dimension'}!`);
       setTimeout(() => {
-        try {
-          bot.setControlState('forward', true);
-          bot.setControlState('sprint', true);
-          setTimeout(() => {
-            safeClearControl(bot, 'forward');
-            safeClearControl(bot, 'sprint');
-          }, 650);
-        } catch {}
+        if (!alive || !bot.entity) return;
+        bot.setControlState('forward', true);
+        bot.setControlState('sprint', true);
+        setTimeout(() => { if (alive) { safeClearControl(bot, 'forward'); safeClearControl(bot, 'sprint'); } }, 600);
       }, 300);
     }
   });
 
-  // --- Runner Observation & Velocity Tracking ---
-
   function updateRunnerObservations() {
-    const now = Date.now();
-    const visible = [];
-
+    const now = Date.now(), visible = [];
     for (const name of runnerNames) {
-      const player = bot.players?.[name];
-      const entity = player?.entity;
-      let mem = runnerMemory.get(name) || {
-        username: name,
-        lastPos: null,
-        lastSeenAt: 0,
-        velocity: new Vec3(0, 0, 0),
-        heading: null,
-        dimension: bot.game?.dimension || 'overworld',
-        lastPortalPos: null,
-        hasShield: false
-      };
-
-      if (entity && entity.position) {
-        const pos = entity.position.clone();
-        if (mem.lastPos && now - mem.lastSeenAt > 120 && now - mem.lastSeenAt < 4000) {
-          const dt = (now - mem.lastSeenAt) / 1000;
-          const vx = (pos.x - mem.lastPos.x) / dt;
-          const vz = (pos.z - mem.lastPos.z) / dt;
-          // Exponential smoothing for stable velocity/heading
-          mem.velocity = new Vec3(
-            mem.velocity.x * 0.5 + vx * 0.5,
-            0,
-            mem.velocity.z * 0.5 + vz * 0.5
-          );
-          const comp = vectorToCompass(mem.velocity.x, mem.velocity.z);
-          if (comp) mem.heading = comp;
+      const ent = bot.players?.[name]?.entity;
+      const m = mem.get(name) || { username: name, lastPos: null, lastSeenAt: 0, vel: new Vec3(0, 0, 0), heading: null, lastPortalPos: null, hasShield: false };
+      if (ent?.position && bot.entity) {
+        const pos = ent.position.clone();
+        const dt = (now - m.lastSeenAt) / 1000;
+        if (m.lastPos && dt > 0.12 && dt < 4) {
+          m.vel = new Vec3(m.vel.x * 0.5 + ((pos.x - m.lastPos.x) / dt) * 0.5, 0, m.vel.z * 0.5 + ((pos.z - m.lastPos.z) / dt) * 0.5);
+          m.heading = compass(m.vel.x, m.vel.z) || m.heading;
         }
-        mem.lastPos = pos;
-        mem.lastSeenAt = now;
-        mem.dimension = bot.game?.dimension || 'overworld';
-
-        // Check if runner is standing in or right next to a portal
-        const nearPortal = bot.findBlock({
-          point: pos,
-          matching: b => b?.name === 'nether_portal' || b?.name === 'end_portal',
-          maxDistance: 5
-        });
-        if (nearPortal) {
-          mem.lastPortalPos = nearPortal.position.clone();
-        }
-
-        // Check if runner has shield equipped in offhand/hand
-        const eq = entity.equipment || [];
-        mem.hasShield = eq.some(e => e && e.name === 'shield');
-
-        visible.push({
-          username: name,
-          entity,
-          pos,
-          distance: bot.entity.position.distanceTo(pos),
-          velocity: mem.velocity.clone(),
-          heading: mem.heading,
-          hasShield: mem.hasShield
-        });
+        m.lastPos = pos;
+        m.lastSeenAt = now;
+        m.hasShield = (ent.equipment || []).some(e => e?.name === 'shield');
+        const portal = bot.findBlock({ point: pos, matching: b => b?.name === 'nether_portal' || b?.name === 'end_portal', maxDistance: 5 });
+        if (portal) m.lastPortalPos = portal.position.clone();
+        visible.push({ username: name, entity: ent, pos, distance: bot.entity.position.distanceTo(pos), velocity: m.vel.clone(), heading: m.heading, hasShield: m.hasShield });
       }
-
-      runnerMemory.set(name, mem);
+      mem.set(name, m);
     }
-
-    visible.sort((a, b) => a.distance - b.distance);
-    return visible;
+    return visible.sort((a, b) => a.distance - b.distance);
   }
 
   function getRunnerSnapshots() {
     const now = Date.now();
-    const out = [];
-    for (const name of runnerNames) {
-      const player = bot.players?.[name];
-      const entity = player?.entity;
-      const mem = runnerMemory.get(name);
-      if (entity && entity.position && bot.entity) {
-        out.push({
-          username: name,
-          visible: true,
-          distance: Math.round(bot.entity.position.distanceTo(entity.position)),
-          yDiff: Math.round(entity.position.y - bot.entity.position.y),
-          heading: mem?.heading || null,
-          hasShield: Boolean(mem?.hasShield),
-          lastPortal: Boolean(mem?.lastPortalPos),
-          lastKnownSecAgo: 0
-        });
-      } else {
-        out.push({
-          username: name,
-          visible: false,
-          distance: mem?.lastPos && bot.entity ? Math.round(bot.entity.position.distanceTo(mem.lastPos)) : null,
-          yDiff: null,
-          heading: mem?.heading || null,
-          hasShield: Boolean(mem?.hasShield),
-          lastPortal: Boolean(mem?.lastPortalPos),
-          lastKnownSecAgo: mem?.lastSeenAt ? Math.round((now - mem.lastSeenAt) / 1000) : null
-        });
+    return [...runnerNames].map(name => {
+      const ent = bot.players?.[name]?.entity;
+      const m = mem.get(name);
+      if (ent?.position && bot.entity) {
+        return { username: name, visible: true, distance: Math.round(bot.entity.position.distanceTo(ent.position)), heading: m?.heading || null, hasShield: Boolean(m?.hasShield), lastPortal: Boolean(m?.lastPortalPos), lastKnownSecAgo: 0 };
       }
-    }
-    return out;
+      return { username: name, visible: false, distance: m?.lastPos && bot.entity ? Math.round(bot.entity.position.distanceTo(m.lastPos)) : null, heading: m?.heading || null, hasShield: Boolean(m?.hasShield), lastPortal: Boolean(m?.lastPortalPos), lastKnownSecAgo: m?.lastSeenAt ? Math.round((now - m.lastSeenAt) / 1000) : null };
+    });
   }
 
-  function getRecentClueSummary() {
-    if (!lastClue || Date.now() - lastClue.at > 45000 || !bot.entity) return null;
-    return {
-      kind: lastClue.kind,
-      dist: Math.round(bot.entity.position.distanceTo(lastClue.pos)),
-      secAgo: Math.round((Date.now() - lastClue.at) / 1000)
-    };
-  }
-
-  // --- Water Crossing Detection & True 1.13+ Sprint-Swim ---
-
-  function countWaterAhead(targetPos, maxCheck = 26) {
+  function waterAhead(targetPos, maxCheck = 26) {
     if (!bot.entity || !targetPos) return 0;
-    const start = bot.entity.position;
-    const dx = targetPos.x - start.x;
-    const dz = targetPos.z - start.z;
-    const dist = Math.hypot(dx, dz);
+    const s = bot.entity.position, dx = targetPos.x - s.x, dz = targetPos.z - s.z, dist = Math.hypot(dx, dz);
     if (dist < 4) return 0;
-    const ux = dx / dist;
-    const uz = dz / dist;
-    const limit = Math.min(maxCheck, Math.floor(dist));
-    let waterCount = 0;
-    for (let step = 2; step <= limit; step += 2) {
-      const x = Math.floor(start.x + ux * step);
-      const z = Math.floor(start.z + uz * step);
-      const y = Math.floor(start.y);
-      const b0 = bot.blockAt(new Vec3(x, y, z));
-      const b1 = bot.blockAt(new Vec3(x, y - 1, z));
-      if (isWaterBlock(b0) || isWaterBlock(b1)) {
-        waterCount += 2;
-      } else if (waterCount > 0) {
-        break;
-      }
+    const ux = dx / dist, uz = dz / dist, lim = Math.min(maxCheck, Math.floor(dist));
+    let w = 0;
+    for (let step = 2; step <= lim; step += 2) {
+      const x = Math.floor(s.x + ux * step), y = Math.floor(s.y), z = Math.floor(s.z + uz * step);
+      if (isWater(bot.blockAt(new Vec3(x, y, z))) || isWater(bot.blockAt(new Vec3(x, y - 1, z)))) w += 2;
+      else if (w > 0) break;
     }
-    return waterCount;
+    return w;
   }
 
-  function stopManualSwim() {
-    if (!inManualSwim) return;
-    inManualSwim = false;
-    submergedSince = 0;
+  function stopSwim() {
+    if (!inSwim) return;
+    inSwim = false;
+    submergedAt = 0;
     safeClearControl(bot, 'forward');
     safeClearControl(bot, 'sprint');
     safeClearControl(bot, 'jump');
   }
 
-  /**
-   * True 1.13-1.21.11 sprint-swimming (~5.61 m/s vs ~2.0 m/s dog-paddling).
-   * Bypasses mineflayer-pathfinder (which refuses underwater nodes) and guards
-   * against Mineflayer #4212 stale oxygenLevel via an 8s submersion timer.
-   */
   function tickSprintSwim(targetPos) {
-    if (!bot.entity || !targetPos) return false;
-    const pos = bot.entity.position;
-    const inWater = Boolean(bot.entity.isInWater);
-    if (!inWater) {
-      stopManualSwim();
-      waterStuckSince = 0;
-      lastWaterProgressPos = null;
-      return false;
-    }
-
-    const now = Date.now();
-    const dx = targetPos.x - pos.x;
-    const dz = targetPos.z - pos.z;
-    const horizDist = Math.hypot(dx, dz);
-
-    // Check if there is solid land immediately ahead (shore climb-out!)
-    const ux = horizDist > 0.1 ? dx / horizDist : 0;
-    const uz = horizDist > 0.1 ? dz / horizDist : 0;
+    if (!bot.entity?.isInWater || !targetPos) { stopSwim(); waterStuckAt = 0; waterProgPos = null; return false; }
+    const now = Date.now(), pos = bot.entity.position, dx = targetPos.x - pos.x, dz = targetPos.z - pos.z, hDist = Math.hypot(dx, dz);
+    const ux = hDist > 0.1 ? dx / hDist : 0, uz = hDist > 0.1 ? dz / hDist : 0;
     const aheadFoot = bot.blockAt(new Vec3(Math.floor(pos.x + ux * 1.1), Math.floor(pos.y), Math.floor(pos.z + uz * 1.1)));
     const aheadHead = bot.blockAt(new Vec3(Math.floor(pos.x + ux * 1.1), Math.floor(pos.y + 1), Math.floor(pos.z + uz * 1.1)));
-    const blockAbove = bot.blockAt(pos.offset(0, 1.5, 0));
-    const headUnderwater = isWaterBlock(bot.blockAt(pos.offset(0, 1.2, 0)));
 
-    // Only hijack from pathfinder when open water is ahead (not stuck against shore wall)
-    const waterAhead = countWaterAhead(targetPos, 14);
-    const atShoreWall = isSolidBlock(aheadFoot) && !isWaterBlock(aheadFoot);
-    if (atShoreWall && !isSolidBlock(aheadHead)) {
-      // Climbing onto shore: jump + forward out of water
-      if (!inManualSwim) {
-        bot.pathfinder?.setGoal(null);
-        bot.pathfinder?.stop?.();
-        inManualSwim = true;
-      }
-      const yaw = Math.atan2(-dx, -dz);
-      bot.look(yaw, 0.05, true).catch(() => {});
+    // Climbing onto shore
+    if (isSolid(aheadFoot) && !isSolid(aheadHead)) {
+      if (!inSwim) { bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.(); inSwim = true; }
+      bot.look(Math.atan2(-dx, -dz), 0.05, true).catch(() => {});
       bot.setControlState('forward', true);
       bot.setControlState('sprint', true);
       bot.setControlState('jump', true);
       return true;
     }
+    if (waterAhead(targetPos, 14) < 4 && hDist < 6) { stopSwim(); return false; }
+    if (!waterProgPos || pos.distanceTo(waterProgPos) > 1.8) { waterProgPos = pos.clone(); waterStuckAt = now; }
+    else if (now - waterStuckAt > 4500) { stopSwim(); return false; }
 
-    if (waterAhead < 4 && horizDist < 6) {
-      stopManualSwim();
-      return false;
-    }
-
-    // Track water-stuck escalation (if barely moved in 4s, let pathfinder climb out)
-    if (!lastWaterProgressPos || pos.distanceTo(lastWaterProgressPos) > 1.8) {
-      lastWaterProgressPos = pos.clone();
-      waterStuckSince = now;
-    } else if (now - waterStuckSince > 4500) {
-      stopManualSwim();
-      return false;
-    }
-
-    // Take clean ownership from pathfinder
-    if (!inManualSwim) {
-      bot.pathfinder?.setGoal(null);
-      bot.pathfinder?.stop?.();
-      inManualSwim = true;
-      currentMode = 'SPRINT_SWIM';
-    }
-
-    if (headUnderwater) {
-      if (!submergedSince) submergedSince = now;
-    } else {
-      submergedSince = 0;
-    }
-
-    // Breath guard: surface if oxygen <= 8 OR submerged > 8s (handles stale oxygenLevel #4212)
-    const lowAir = (bot.oxygenLevel ?? 20) <= 8 || (submergedSince > 0 && now - submergedSince > 8000);
-    if (lowAir && now >= surfacingUntil) {
-      surfacingUntil = now + 1800;
-    }
+    if (!inSwim) { bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.(); inSwim = true; currentMode = 'SPRINT_SWIM'; }
+    const headUnder = isWater(bot.blockAt(pos.offset(0, 1.2, 0)));
+    submergedAt = headUnder ? (submergedAt || now) : 0;
+    if (((bot.oxygenLevel ?? 20) <= 8 || (submergedAt && now - submergedAt > 8000)) && now >= surfaceUntil) surfaceUntil = now + 1800;
 
     const yaw = Math.atan2(-dx, -dz);
-    if (now < surfacingUntil) {
+    if (now < surfaceUntil) {
       bot.look(yaw, 0.45, true).catch(() => {});
-      bot.setControlState('forward', true);
-      bot.setControlState('sprint', false);
-      bot.setControlState('jump', true);
-    } else if (!headUnderwater && isWaterBlock(bot.blockAt(pos.offset(0, -0.5, 0)))) {
-      // Dive slightly to enter horizontal 1.13+ sprint-swim pose (NEVER hold jump!)
+      bot.setControlState('forward', true); bot.setControlState('sprint', false); bot.setControlState('jump', true);
+    } else if (!headUnder && isWater(bot.blockAt(pos.offset(0, -0.5, 0)))) {
       bot.look(yaw, -0.28, true).catch(() => {});
-      bot.setControlState('jump', false);
-      bot.setControlState('forward', true);
-      bot.setControlState('sprint', true);
+      bot.setControlState('jump', false); bot.setControlState('forward', true); bot.setControlState('sprint', true);
     } else {
-      // Horizontal high-speed sprint-swim (pitch ~0, jump=false, forward=true, sprint=true)
-      const pitch = isSolidBlock(blockAbove) ? -0.1 : 0.0;
-      bot.look(yaw, pitch, true).catch(() => {});
-      bot.setControlState('jump', false);
-      bot.setControlState('forward', true);
-      bot.setControlState('sprint', true);
+      bot.look(yaw, isSolid(bot.blockAt(pos.offset(0, 1.5, 0))) ? -0.1 : 0, true).catch(() => {});
+      bot.setControlState('jump', false); bot.setControlState('forward', true); bot.setControlState('sprint', true);
     }
-
     return true;
   }
 
-  // --- Real #4222 Boat Packet Controller ---
-
   function stopBoatLoop() {
-    if (boatInterval) {
-      clearInterval(boatInterval);
-      boatInterval = null;
-    }
-    boatActive = false;
-    boatTargetPos = null;
-    boatVelocity = new Vec3(0, 0, 0);
+    if (boatTimer) clearInterval(boatTimer);
+    boatTimer = null; boatActive = false; boatTarget = null; boatVel = new Vec3(0, 0, 0);
   }
 
-  async function dismountAndRecoverBoat(safeToRecover = false) {
+  async function dismountBoat(recover = false) {
     stopBoatLoop();
-    const prevBoat = bot.vehicle;
-    try {
-      if (bot.vehicle) {
-        await Promise.race([bot.dismount(), sleep(1500)]);
-      }
-    } catch {}
-    try {
-      bot._client?.write?.('steer_boat', { leftPaddle: false, rightPaddle: false });
-    } catch {}
-
-    // Optionally break and reclaim boat if not in active close PvP
-    if (safeToRecover && prevBoat && prevBoat.isValid && bot.entity &&
-        bot.entity.position.distanceTo(prevBoat.position) <= 4.5) {
-      try {
-        for (let i = 0; i < 4 && prevBoat.isValid; i++) {
-          bot.attack(prevBoat);
-          await sleep(180);
-        }
-      } catch {}
+    const prev = bot.vehicle;
+    if (bot.vehicle) try { await Promise.race([bot.dismount(), sleep(1200)]); } catch {}
+    try { bot._client?.write?.('steer_boat', { leftPaddle: false, rightPaddle: false }); } catch {}
+    if (recover && prev?.isValid && bot.entity?.position.distanceTo(prev.position) <= 4.5) {
+      for (let i = 0; i < 4 && prev.isValid && alive; i++) { try { bot.attack(prev); } catch {} await sleep(180); }
     }
   }
 
-  /**
-   * Drives a 50ms packet loop while mounted in a boat to bypass Mineflayer #4222
-   * (where bot.on('mount') pauses physicsTick and bot.moveVehicle moves 0.00 blocks).
-   */
-  function startBoatPacketLoop() {
+  function startBoatLoop() {
     stopBoatLoop();
-    boatActive = true;
-    boatMountedAt = Date.now();
-    boatVelocity = new Vec3(0, 0, 0);
-    currentMode = 'BOAT_CHASE';
+    boatActive = true; boatMountedAt = Date.now(); currentMode = 'BOAT_CHASE';
+    bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.();
 
-    bot.pathfinder?.setGoal(null);
-    bot.pathfinder?.stop?.();
+    boatTimer = setInterval(() => {
+      if (!alive || !boatActive || !bot.entity || !bot.vehicle || !boatTarget) { stopBoatLoop(); return; }
+      const v = bot.vehicle.position || bot.entity.position;
+      const dx = boatTarget.x - v.x, dz = boatTarget.z - v.z, hDist = Math.hypot(dx, dz);
+      if (hDist <= 6.5 || Date.now() - boatMountedAt > 25000) { dismountBoat(hDist > 10).catch(() => {}); return; }
+      const ux = dx / hDist, uz = dz / hDist;
+      const a0 = bot.blockAt(new Vec3(Math.floor(v.x + ux * 1.6), Math.floor(v.y), Math.floor(v.z + uz * 1.6)));
+      const a1 = bot.blockAt(new Vec3(Math.floor(v.x + ux * 1.6), Math.floor(v.y + 1), Math.floor(v.z + uz * 1.6)));
+      if (isSolid(a0) || isSolid(a1)) { dismountBoat(hDist > 12).catch(() => {}); return; }
 
-    boatInterval = setInterval(() => {
-      if (!boatActive || !bot.entity || !bot.vehicle || !boatTargetPos) {
-        stopBoatLoop();
-        return;
-      }
+      boatVel.x = boatVel.x * 0.9 + ux * 0.04;
+      boatVel.z = boatVel.z * 0.9 + uz * 0.04;
+      const spd = Math.hypot(boatVel.x, boatVel.z);
+      if (spd > 0.38) { boatVel.x = (boatVel.x / spd) * 0.38; boatVel.z = (boatVel.z / spd) * 0.38; }
 
-      const vPos = bot.vehicle.position || bot.entity.position;
-      const dx = boatTargetPos.x - vPos.x;
-      const dz = boatTargetPos.z - vPos.z;
-      const horizDist = Math.hypot(dx, dz);
+      v.x += boatVel.x; v.z += boatVel.z;
+      if (isWater(bot.blockAt(new Vec3(Math.floor(v.x), Math.floor(v.y + 1), Math.floor(v.z))))) v.y += 0.08;
+      else if (!isWater(bot.blockAt(new Vec3(Math.floor(v.x), Math.floor(v.y), Math.floor(v.z))))) v.y = Math.floor(v.y) + 0.05;
 
-      // Dismount if close to target or if mounted > 25s with no progress
-      if (horizDist <= 6.5 || Date.now() - boatMountedAt > 25000) {
-        dismountAndRecoverBoat(horizDist > 10).catch(() => {});
-        return;
-      }
-
-      const ux = dx / horizDist;
-      const uz = dz / horizDist;
-
-      // Check solid shore block right ahead of boat
-      const aheadPos = new Vec3(Math.floor(vPos.x + ux * 1.6), Math.floor(vPos.y), Math.floor(vPos.z + uz * 1.6));
-      const aheadUp = new Vec3(Math.floor(vPos.x + ux * 1.6), Math.floor(vPos.y + 1), Math.floor(vPos.z + uz * 1.6));
-      if (isSolidBlock(bot.blockAt(aheadPos)) || isSolidBlock(bot.blockAt(aheadUp))) {
-        dismountAndRecoverBoat(horizDist > 12).catch(() => {});
-        return;
-      }
-
-      // Vanilla IN_WATER boat physics: friction 0.9, accel 0.04 blocks/tick (~8 m/s max)
-      boatVelocity.x = boatVelocity.x * 0.9 + ux * 0.04;
-      boatVelocity.z = boatVelocity.z * 0.9 + uz * 0.04;
-      const speed = Math.hypot(boatVelocity.x, boatVelocity.z);
-      const maxPerTick = 0.39; // ~7.8 blocks/sec (safe under Paper boat anticheat)
-      if (speed > maxPerTick) {
-        boatVelocity.x = (boatVelocity.x / speed) * maxPerTick;
-        boatVelocity.z = (boatVelocity.z / speed) * maxPerTick;
-      }
-
-      const nextX = vPos.x + boatVelocity.x;
-      const nextZ = vPos.z + boatVelocity.z;
-      // Keep boat floating on water surface
-      const waterHere = bot.blockAt(new Vec3(Math.floor(nextX), Math.floor(vPos.y), Math.floor(nextZ)));
-      const waterAbove = bot.blockAt(new Vec3(Math.floor(nextX), Math.floor(vPos.y + 1), Math.floor(nextZ)));
-      let nextY = vPos.y;
-      if (isWaterBlock(waterAbove)) nextY += 0.08;
-      else if (!isWaterBlock(waterHere)) nextY = Math.floor(vPos.y) + 0.05;
-
-      // Update local vehicle position & send raw protocol packets
-      vPos.x = nextX;
-      vPos.y = nextY;
-      vPos.z = nextZ;
-
-      const yawRad = Math.atan2(-dx, -dz);
       const yawDeg = (-Math.atan2(dx, dz) * 180) / Math.PI;
-
       try {
+        // Send ONLY steer_boat + vehicle_move (avoid raw 'look' packet which changed schema in 1.21.2+)
         bot._client.write('steer_boat', { leftPaddle: true, rightPaddle: true });
-        bot._client.write('look', { yaw: yawDeg, pitch: 0, onGround: false });
-        bot._client.write('vehicle_move', {
-          x: nextX,
-          y: nextY,
-          z: nextZ,
-          yaw: yawDeg,
-          pitch: 0
-        });
-        bot.entity.yaw = yawRad;
-      } catch {
-        stopBoatLoop();
-      }
+        bot._client.write('vehicle_move', { x: v.x, y: v.y, z: v.z, yaw: yawDeg, pitch: 0 });
+      } catch { stopBoatLoop(); }
     }, 50);
-    boatInterval.unref?.();
+    boatTimer.unref?.();
   }
 
   async function tryDeployBoat(targetPos) {
     if (boatActive || bot.vehicle) return true;
     const now = Date.now();
-    if (now - lastBoatAttemptAt < 10000) return false;
-    if (!hasBoat(bot)) return false;
+    if (now - lastBoatTryAt < 10000 || !hasBoat(bot)) return false;
+    const w = waterAhead(targetPos, 28);
+    if (w < 12) return false;
+    const item = findBoatItem(bot);
+    const wb = item && bot.findBlock({ matching: b => Boolean(b?.position && isWater(b) && isAir(bot.blockAt(b.position.plus(UP)))), maxDistance: 5 });
+    if (!wb) return false;
 
-    const waterWidth = countWaterAhead(targetPos, 28);
-    if (waterWidth < 12) return false;
-
-    const boatItem = findBoatItem(bot);
-    if (!boatItem) return false;
-
-    // Find a water surface block near the bot toward targetPos
-    const waterBlock = bot.findBlock({
-      matching: b => Boolean(b?.position && isWaterBlock(b) && isAirLike(bot.blockAt(b.position.plus(UP)))),
-      maxDistance: 5
-    });
-    if (!waterBlock) return false;
-
-    lastBoatAttemptAt = now;
-    stopManualSwim();
-    bot.pathfinder?.setGoal(null);
-    bot.pathfinder?.stop?.();
-
+    lastBoatTryAt = now;
+    stopSwim();
+    bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.();
     try {
-      await bot.equip(boatItem, 'hand');
-      await bot.lookAt(waterBlock.position.offset(0.5, 1.0, 0.5), true);
-      try {
-        await Promise.race([
-          bot.placeEntity(waterBlock, UP),
-          sleep(2500).then(() => { throw new Error('placeEntity timeout'); })
-        ]);
-      } catch {
-        bot.activateItem();
-      }
-
-      await sleep(350);
-      const boatEnt = bot.nearestEntity(e =>
-        isBoatEntity(e) && e.position && bot.entity.position.distanceTo(e.position) <= 5.5
-      );
-      if (!boatEnt) return false;
-
-      await Promise.race([
-        bot.mount(boatEnt),
-        sleep(2500).then(() => { throw new Error('mount timeout'); })
-      ]);
-
-      if (bot.vehicle) {
-        boatTargetPos = targetPos.clone();
-        onStatus(`Deployed ${boatItem.name} across ${waterWidth}m water!`);
-        startBoatPacketLoop();
-        return true;
-      }
-    } catch {
-      // Fall back cleanly to sprint-swim
-    }
+      await bot.equip(item, 'hand');
+      await bot.lookAt(wb.position.offset(0.5, 1.0, 0.5), true);
+      try { await Promise.race([bot.placeEntity(wb, UP), sleep(2200).then(() => { throw new Error('t'); })]); }
+      catch { bot.activateItem(); }
+      await sleep(320);
+      const ent = bot.nearestEntity(e => isBoatEnt(e) && e.position && bot.entity.position.distanceTo(e.position) <= 5.5);
+      if (!ent) return false;
+      await Promise.race([bot.mount(ent), sleep(2200).then(() => { throw new Error('t'); })]);
+      if (bot.vehicle) { boatTarget = targetPos.clone(); onStatus(`Deployed ${item.name} across ${w}m water!`); startBoatLoop(); return true; }
+    } catch {}
     return false;
   }
 
-  // --- Rubberband-Aware Sprint-Jump on Land ---
-
   function tickSprintJump() {
-    if (!config.sprintJump || !bot.entity || boatActive || inManualSwim || bot.entity.isInWater) return;
-    const now = Date.now();
-    const pos = bot.entity.position;
-
-    if (lastPosSample && now - lastPosSampleAt < 350) {
-      // Detect Paper rubberband snap-back (instant backward jump > 1.5m while moving forward)
-      const moved = pos.distanceTo(lastPosSample);
-      if (moved > 2.4 && bot.entity.onGround) {
-        rubberbandCooldownUntil = now + 4000;
-      }
-    }
-    lastPosSample = pos.clone();
-    lastPosSampleAt = now;
-
-    if (now < rubberbandCooldownUntil) return;
-    if (!bot.pathfinder?.isMoving?.()) return;
-
+    if (!config.sprintJump || !bot.entity || boatActive || inSwim || bot.entity.isInWater) return;
+    const now = Date.now(), pos = bot.entity.position;
+    if (lastSamplePos && now - lastSampleAt < 350 && pos.distanceTo(lastSamplePos) > 2.4 && bot.entity.onGround) rubberbandUntil = now + 4000;
+    lastSamplePos = pos.clone(); lastSampleAt = now;
+    if (now < rubberbandUntil || !bot.pathfinder?.isMoving?.()) return;
     bot.setControlState('sprint', true);
-    if (bot.entity.onGround && now - lastSprintJumpAt > 420 && (bot.food ?? 20) > 6) {
-      // Don't sprint-jump when ceiling is low (2-high tunnel) or right next to lava
-      const headClear = isAirLike(bot.blockAt(pos.offset(0, 2.2, 0)));
-      const belowSafe = !isHazardBlock(bot.blockAt(pos.offset(0, -1, 0)));
-      if (headClear && belowSafe) {
-        lastSprintJumpAt = now;
-        bot.setControlState('jump', true);
-        setTimeout(() => safeClearControl(bot, 'jump'), 110);
-      }
+    if (bot.entity.onGround && now - lastJumpAt > 440 && (bot.food ?? 20) > 6 && isAir(bot.blockAt(pos.offset(0, 2.2, 0))) && !isHazardBlock(bot.blockAt(pos.offset(0, -1, 0)))) {
+      lastJumpAt = now;
+      bot.setControlState('jump', true);
+      setTimeout(() => { if (alive) safeClearControl(bot, 'jump'); }, 105);
     }
   }
 
-  // --- Village Suppression & Frontier Search ---
-
-  function isVillageArea(pos) {
-    const markers = bot.findBlocks({
-      point: pos,
-      matching: b => VILLAGE_MARKER_BLOCKS.has(b?.name),
-      maxDistance: 18,
-      count: 4
-    });
-    return markers.length >= 4;
-  }
-
-  function pickSearchTarget(preferredRunnerName = null) {
+  function pickSearchTarget(prefName = null) {
     const now = Date.now();
-
-    // 1. Fresh sensory clue (sound, live mining, placed block) takes top priority
     if (lastClue && now - lastClue.at < 35000) {
-      if (bot.entity.position.distanceTo(lastClue.pos) <= 5) {
-        lastClue = null;
-      } else {
-        return { pos: lastClue.pos, label: `clue (${lastClue.kind})` };
+      if (bot.entity.position.distanceTo(lastClue.pos) <= 5) lastClue = null;
+      else return lastClue.pos;
+    }
+    const cands = [...mem.values()].filter(m => m.lastPos && now - m.lastSeenAt < (config.trackTimeoutMs || 60000) * 3)
+      .sort((a, b) => (prefName && a.username === prefName ? -1 : prefName && b.username === prefName ? 1 : b.lastSeenAt - a.lastSeenAt));
+    if (cands.length) {
+      const m = cands[0];
+      if (bot.entity.position.distanceTo(m.lastPos) > 8) return m.lastPos;
+      const vLen = Math.hypot(m.vel.x, m.vel.z);
+      if (vLen > 0.4 && (now - m.lastSeenAt) < 120000) {
+        const push = Math.min(72, Math.max(24, ((now - m.lastSeenAt) / 1000) * 3.5));
+        return new Vec3(m.lastPos.x + (m.vel.x / vLen) * push, bot.entity.position.y, m.lastPos.z + (m.vel.z / vLen) * push);
       }
     }
-
-    // 2. Last known runner position + extrapolate along their recorded escape heading
-    const candidates = [...runnerMemory.values()]
-      .filter(m => m.lastPos && now - m.lastSeenAt < (config.trackTimeoutMs || 60000) * 3)
-      .sort((a, b) => {
-        if (preferredRunnerName) {
-          if (a.username === preferredRunnerName) return -1;
-          if (b.username === preferredRunnerName) return 1;
-        }
-        return b.lastSeenAt - a.lastSeenAt;
-      });
-
-    if (candidates.length > 0) {
-      const m = candidates[0];
-      const ageSec = (now - m.lastSeenAt) / 1000;
-      const distToLast = bot.entity.position.distanceTo(m.lastPos);
-      if (distToLast > 8) {
-        return { pos: m.lastPos, label: `${m.username}'s last pos` };
-      }
-      // Already reached lastPos -> extrapolate along escape velocity vector!
-      const vLen = Math.hypot(m.velocity.x, m.velocity.z);
-      if (vLen > 0.4 && ageSec < 120) {
-        const pushDist = Math.min(75, Math.max(24, ageSec * 3.5));
-        const extrap = new Vec3(
-          m.lastPos.x + (m.velocity.x / vLen) * pushDist,
-          bot.entity.position.y,
-          m.lastPos.z + (m.velocity.z / vLen) * pushDist
-        );
-        return { pos: extrap, label: `${m.username}'s ${m.heading || 'escape'} trail` };
+    // Throttled clue block scan (max once every 2.5s, radius 32 so keepalive never stalls)
+    if (now - lastClueScanAt > 2500) {
+      lastClueScanAt = now;
+      const cb = bot.findBlock({ matching: b => Boolean(b?.position && CLUE_BLOCKS.has(b.name) && !isRecentBotEdit(bot, b.position, 60000)), maxDistance: 32 });
+      if (cb && bot.entity.position.distanceTo(cb.position) > 6 &&
+          bot.findBlocks({ point: cb.position, matching: b => VILLAGE_MARKERS.has(b?.name), maxDistance: 16, count: 4 }).length < 4) {
+        return cb.position;
       }
     }
-
-    // 3. Scan for non-village player-placed blocks (torches, crafting tables, furnaces)
-    const clueBlock = bot.findBlock({
-      matching: b => Boolean(b?.position && PLAYER_CLUE_BLOCKS.has(b.name) && !isRecentBotEdit(bot, b.position, 60000)),
-      maxDistance: 48
-    });
-    if (clueBlock && !isVillageArea(clueBlock.position) &&
-        bot.entity.position.distanceTo(clueBlock.position) > 6) {
-      return { pos: clueBlock.position, label: `trail block (${clueBlock.name})` };
+    if (!searchGoal || now - searchGoalAt > 14000 || bot.entity.position.distanceTo(searchGoal) < 8) {
+      searchAngle += 1.05;
+      searchStep = Math.min(config.searchRadius || 140, 42 + ((searchStep + 22) % 96));
+      searchGoal = new Vec3(bot.entity.position.x + Math.cos(searchAngle) * searchStep, bot.entity.position.y, bot.entity.position.z + Math.sin(searchAngle) * searchStep);
+      searchGoalAt = now;
     }
-
-    // 4. Expanding frontier spiral sweep
-    if (!activeSearchGoal || now - activeSearchGoalAt > 14000 ||
-        bot.entity.position.distanceTo(activeSearchGoal) < 8) {
-      searchAngle += 1.05; // ~60 degrees per leg
-      searchRadiusStep = Math.min(config.searchRadius || 140, 42 + ((searchRadiusStep + 22) % 100));
-      activeSearchGoal = new Vec3(
-        bot.entity.position.x + Math.cos(searchAngle) * searchRadiusStep,
-        bot.entity.position.y,
-        bot.entity.position.z + Math.sin(searchAngle) * searchRadiusStep
-      );
-      activeSearchGoalAt = now;
-    }
-
-    return { pos: activeSearchGoal, label: `frontier sweep (${Math.round(searchRadiusStep)}m)` };
+    return searchGoal;
   }
-
-  // --- Main Chase Step ---
 
   async function chaseTarget(target, { strategy = 'HUNT' } = {}) {
-    if (!bot.entity) return false;
-
-    // Portal hold-still guard (4s Java survival portal delay)
-    if (portalHoldUntil > 0) {
-      if (Date.now() < portalHoldUntil) {
-        bot.pathfinder?.setGoal(null);
-        bot.clearControlStates();
-        return true;
-      }
-      portalHoldUntil = 0;
+    if (!alive || !bot.entity) return false;
+    if (portalUntil > 0) {
+      if (Date.now() < portalUntil) { bot.pathfinder?.setGoal(null); bot.clearControlStates(); return true; }
+      portalUntil = 0;
     }
-
-    // Handle AMBUSH_PORTAL strategy
     if (strategy === 'AMBUSH_PORTAL') {
-      const portalMem = [...runnerMemory.values()].find(m => m.lastPortalPos);
-      const portalPos = portalMem?.lastPortalPos ||
-        bot.findBlock({ matching: b => b?.name === 'nether_portal', maxDistance: 48 })?.position;
-      if (portalPos) {
-        const dist = bot.entity.position.distanceTo(portalPos);
-        if (dist <= 1.8) {
-          portalDimensionBefore = bot.game?.dimension || 'overworld';
-          portalHoldUntil = Date.now() + 6500;
-          bot.pathfinder?.setGoal(null);
-          bot.clearControlStates();
-          currentMode = 'PORTAL_CROSS';
-          onStatus('Holding inside portal to follow runner...');
+      const p = [...mem.values()].find(m => m.lastPortalPos)?.lastPortalPos || bot.findBlock({ matching: b => b?.name === 'nether_portal', maxDistance: 32 })?.position;
+      if (p) {
+        if (bot.entity.position.distanceTo(p) <= 1.8) {
+          portalDimBefore = bot.game?.dimension || 'overworld';
+          portalUntil = Date.now() + 6500;
+          bot.pathfinder?.setGoal(null); bot.clearControlStates(); currentMode = 'PORTAL_CROSS';
+          onStatus('Holding in portal to follow runner...');
           return true;
         }
-        bot.pathfinder.setGoal(new GoalNear(portalPos.x, portalPos.y, portalPos.z, 1), true);
+        bot.pathfinder.setGoal(new GoalNear(p.x, p.y, p.z, 1), true);
         currentMode = 'PORTAL_APPROACH';
         return true;
       }
     }
 
-    // Determine target position (visible runner, cut-off intercept point, or search target)
-    let destPos = null;
-    if (target && target.entity && target.entity.position) {
-      destPos = target.entity.position.clone();
+    let dest = null;
+    if (target?.entity?.position) {
+      dest = target.entity.position.clone();
       if (strategy === 'CUT_OFF' && target.velocity) {
-        const speed = Math.hypot(target.velocity.x, target.velocity.z);
-        if (speed > 0.6 && target.distance >= 8 && target.distance <= 40) {
-          const leadSec = Math.min(2.8, target.distance / 7.0);
-          destPos = destPos.offset(target.velocity.x * leadSec, 0, target.velocity.z * leadSec);
+        const spd = Math.hypot(target.velocity.x, target.velocity.z);
+        if (spd > 0.6 && target.distance >= 8 && target.distance <= 40) {
+          const lead = Math.min(2.8, target.distance / 7);
+          dest = dest.offset(target.velocity.x * lead, 0, target.velocity.z * lead);
         }
       }
     } else {
-      const picked = pickSearchTarget(target?.username || null);
-      destPos = picked.pos;
+      dest = pickSearchTarget(target?.username || null);
       currentMode = 'SEARCH';
     }
+    if (!dest) return false;
 
-    if (!destPos) return false;
+    if (boatActive && bot.vehicle) { boatTarget = dest.clone(); return true; }
+    if (hasBoat(bot) && waterAhead(dest, 28) >= 12 && await tryDeployBoat(dest)) return true;
+    if (tickSprintSwim(dest)) return true;
 
-    // If currently in a boat, update target and let packet loop drive
-    if (boatActive && bot.vehicle) {
-      boatTargetPos = destPos.clone();
-      return true;
-    }
-
-    // Try deploying boat across wide water (>= 12 blocks)
-    if (hasBoat(bot) && countWaterAhead(destPos, 28) >= 12) {
-      const launched = await tryDeployBoat(destPos);
-      if (launched) return true;
-    }
-
-    // True 1.13+ sprint-swim when in water
-    if (tickSprintSwim(destPos)) {
-      return true;
-    }
-
-    // Standard land chase via pathfinder + rubberband-safe sprint-jump
-    if (target && target.entity && target.entity.position && strategy !== 'CUT_OFF') {
+    if (target?.entity?.position && strategy !== 'CUT_OFF') {
       currentMode = 'CHASE';
       bot.pathfinder.setGoal(new GoalFollow(target.entity, 2), true);
     } else {
       currentMode = strategy === 'CUT_OFF' ? 'CUT_OFF' : 'SEARCH';
-      bot.pathfinder.setGoal(new GoalXZ(Math.floor(destPos.x), Math.floor(destPos.z)), true);
+      bot.pathfinder.setGoal(new GoalXZ(Math.floor(dest.x), Math.floor(dest.z)), true);
     }
-
     tickSprintJump();
     return true;
   }
 
-  function stop() {
-    stopBoatLoop();
-    stopManualSwim();
-    portalHoldUntil = 0;
-    bot.pathfinder?.setGoal(null);
-    currentMode = 'IDLE';
-  }
+  function stop() { stopBoatLoop(); stopSwim(); portalUntil = 0; bot.pathfinder?.setGoal(null); currentMode = 'IDLE'; }
+  function destroy() { alive = false; stop(); }
 
   return {
     updateRunnerObservations,
     getRunnerSnapshots,
-    getRecentClueSummary,
+    getRecentClueSummary: () => (lastClue && Date.now() - lastClue.at <= 45000 && bot.entity) ? { kind: lastClue.kind, dist: Math.round(bot.entity.position.distanceTo(lastClue.pos)) } : null,
     chaseTarget,
     stop,
-    dismountAndRecoverBoat,
+    destroy,
     get isInBoat() { return boatActive && Boolean(bot.vehicle); },
-    get isSwimming() { return inManualSwim; },
     get mode() { return currentMode; }
   };
 }
