@@ -212,6 +212,37 @@ export function installChase(bot, {
     bot.pathfinder.setGoal(new GoalFollow(entity, 1.5), true);
   }
 
+
+  /**
+   * Leads a fleeing runner along their movement heading to cut them off
+   * instead of trailing directly behind their footsteps.
+   */
+  function intercept(entity) {
+    if (!entity?.position || !bot.entity) return;
+    observeRunners([entity]);
+    activeWaypoint = null;
+    searchAnchor = entity.position.clone();
+    searchStep = 0;
+
+    if (Date.now() < waterRescueUntil) return;
+
+    const rec = runnerMemory.get(entity.username.toLowerCase());
+    const dist = bot.entity.position.distanceTo(entity.position);
+    const hLen = rec ? Math.hypot(rec.heading.x, rec.heading.z) : 0;
+
+    if (hLen > 0.25 && dist >= 9 && dist <= 40) {
+      const leadDist = Math.min(14, Math.max(5, dist * 0.42));
+      const ix = entity.position.x + rec.heading.x * leadDist;
+      const iz = entity.position.z + rec.heading.z * leadDist;
+      chasing = true;
+      currentTargetId = null;
+      bot.pathfinder.setGoal(new GoalXZ(ix, iz), true);
+      return;
+    }
+
+    follow(entity);
+  }
+
   function pause() {
     chasing = false;
     currentTargetId = null;
@@ -663,6 +694,7 @@ export function installChase(bot, {
   return {
     observeRunners,
     follow,
+    intercept,
     pause,
     stop,
     setClosingIn,
