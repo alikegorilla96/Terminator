@@ -1,22 +1,23 @@
 /**
- * Strategic LLM Brain for Manhunt Terminator.
+ * Strategic LLM Brain for Manhunt Terminator (v2.1 — Groq-optimized).
  *
  * Runs asynchronously in the background for high-level tactical decisions
- * (target prioritization between 2 runners, gear-up vs. rush, portal ambush,
- * retreat/regroup, and short in-character taunts). Never blocks real-time
- * combat, MLG clutches, swimming, or sprint-jumping.
+ * (2-runner target isolation, intercept/cut-off, gear-up vs. rush, portal
+ * ambush, retreat/regroup, aggression tuning, and short in-character taunts).
+ * Never blocks real-time combat, MLG clutches, swimming, or sprint-jumping.
  *
- * Supports free/small OpenAI-compatible endpoints out of the box:
- *   - groq       (free tier, ultra-fast: llama-3.1-8b-instant)
- *   - gemini     (free tier: gemini-2.5-flash-lite via OpenAI-compat endpoint)
- *   - openrouter (free tier: meta-llama/llama-3.2-3b-instruct:free)
- *   - ollama     (100% free & local, no key needed: llama3.2:3b / qwen2.5:3b)
- *   - custom     (any OpenAI-compatible /v1/chat/completions baseUrl)
+ * Features:
+ *   - Native JSON mode (response_format: json_object) for reliable parsing
+ *   - Short-term tactical memory (last 6 decisions & events) so the bot adapts
+ *   - Automatic model fallback (e.g. llama-3.3-70b-versatile -> llama-3.1-8b-instant on 429)
+ *   - Zero extra npm dependencies (uses Node built-in fetch)
+ *   - Built-in deterministic tactical fallback if offline or unconfigured
  */
 
 export const VALID_STRATEGIES = new Set([
   'HUNT_NEAREST',
   'FOCUS_TARGET',
+  'CUT_OFF',
   'GEAR_UP',
   'SEARCH_AREA',
   'AMBUSH_PORTAL',
@@ -31,26 +32,40 @@ export const VALID_GEAR_GOALS = new Set([
   'blocks'
 ]);
 
+export const VALID_AGGRESSION = new Set([
+  'aggressive',
+  'balanced',
+  'cautious'
+]);
+
 const PROVIDER_DEFAULTS = {
   groq: {
     baseUrl: 'https://api.groq.com/openai/v1/chat/completions',
-    model: 'llama-3.1-8b-instant',
-    envKey: 'GROQ_API_KEY'
+    model: 'llama-3.3-70b-versatile',
+    fallbackModel: 'llama-3.1-8b-instant',
+    envKey: 'GROQ_API_KEY',
+    supportsJsonMode: true
   },
   gemini: {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
     model: 'gemini-2.5-flash-lite',
-    envKey: 'GEMINI_API_KEY'
+    fallbackModel: null,
+    envKey: 'GEMINI_API_KEY',
+    supportsJsonMode: true
   },
   openrouter: {
     baseUrl: 'https://openrouter.ai/api/v1/chat/completions',
     model: 'meta-llama/llama-3.2-3b-instruct:free',
-    envKey: 'OPENROUTER_API_KEY'
+    fallbackModel: null,
+    envKey: 'OPENROUTER_API_KEY',
+    supportsJsonMode: false
   },
   ollama: {
     baseUrl: 'http://127.0.0.1:11434/v1/chat/completions',
     model: 'llama3.2:3b',
-    envKey: null
+    fallbackModel: null,
+    envKey: null,
+    supportsJsonMode: false
   }
 };
 
@@ -58,24 +73,27 @@ export function resolveProviderConfig(llmConfig = {}, env = process.env) {
   const provider = String(llmConfig.provider || 'groq').toLowerCase();
   const preset = PROVIDER_DEFAULTS[provider] || {};
   const baseUrl = (llmConfig.baseUrl || preset.baseUrl || '').trim();
-  const model = (llmConfig.model || preset.model || 'llama-3.1-8b-instant').trim();
+  const model = (llmConfig.model || preset.model || 'llama-3.3-70b-versatile').trim();
+  const fallbackModel = (
+    llmConfig.fallbackModel !== undefined ? llmConfig.fallbackModel : preset.fallbackModel
+  ) || null;
   const apiKey = (
     llmConfig.apiKey ||
     (preset.envKey ? env?.[preset.envKey] : '') ||
     env?.LLM_API_KEY ||
     ''
   ).trim();
+  const supportsJsonMode = Boolean(preset.supportsJsonMode);
 
   const needsKey = provider !== 'ollama' && !/^https?:\/\/(localhost|127\.0\.0\.1)/i.test(baseUrl);
   const ready = Boolean(llmConfig.enabled && baseUrl && (!needsKey || apiKey));
 
-  return { provider, baseUrl, model, apiKey, needsKey, ready };
+  return { provider, baseUrl, model, fallbackModel, apiKey, needsKey, supportsJsonMode, ready };
 }
 
 export function parseBrainResponse(rawText, runnerNames = []) {
   if (!rawText || typeof rawText !== 'string') return null;
 
-  // Strip optional markdown code fences or leading/trailing prose
   let cleaned = rawText.trim();
   const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch) cleaned = fenceMatch[1].trim();
@@ -95,6 +113,8 @@ export function parseBrainResponse(rawText, runnerNames = []) {
   if (!strategy) return null;
 
   const gearGoal = VALID_GEAR_GOALS.has(parsed.gearGoal) ? parsed.gearGoal : 'none';
+  const aggression = VALID_AGGRESSION.has(parsed.aggression) ? parsed.aggression : 'balanced';
+
   let target = typeof parsed.target === 'string' && parsed.target.trim() ? parsed.target.trim() : null;
   if (target && runnerNames.length > 0) {
     const matched = runnerNames.find(n => n.toLowerCase() === target.toLowerCase());
@@ -112,7 +132,7 @@ export function parseBrainResponse(rawText, runnerNames = []) {
     taunt = taunt.replace(/[\r\n]+/g, ' ').slice(0, 80);
   }
 
-  return { strategy, target, gearGoal, reason, taunt };
+  return { strategy, target, gearGoal, aggression, reason, taunt };
 }
 
 /**
@@ -124,31 +144,29 @@ export function decideFallback(snapshot) {
   const tracked = runners.filter(r => !r.visible && (r.lastPortal || r.lastKnownSecAgo !== null))
     .sort((a, c) => (a.lastKnownSecAgo ?? 9999) - (c.lastKnownSecAgo ?? 9999));
 
-  // Low HP with food in inventory -> retreat & heal
   if (b.health <= 7 && b.foodCount > 0 && visible.length > 0 && visible[0].distance < 18) {
     return {
       strategy: 'RETREAT_AND_REGROUP',
       target: visible[0].username,
       gearGoal: 'food',
+      aggression: 'cautious',
       reason: 'Low HP near runners; retreating to eat and recover.',
       taunt: null
     };
   }
 
-  // Visible runners: pick the best target
   if (visible.length > 0) {
-    // If completely unarmed and runners are far (>28m), grab quick stone gear first
     if (b.weaponRank === 0 && visible[0].distance > 28 && b.secondsSinceStart < 120) {
       return {
         strategy: 'GEAR_UP',
         target: visible[0].username,
         gearGoal: 'stone',
+        aggression: 'balanced',
         reason: 'Unarmed with distance to spare; crafting quick starter weapon.',
         taunt: null
       };
     }
 
-    // If 2 runners are visible, focus the closer one (or the one with no shield if similar distance)
     let chosen = visible[0];
     if (visible.length >= 2) {
       const [r1, r2] = visible;
@@ -157,33 +175,38 @@ export function decideFallback(snapshot) {
       }
     }
 
+    // Cut off fleeing runner if they are mid-range and moving
+    const useCutoff = chosen.distance >= 10 && chosen.distance <= 35 && Boolean(chosen.heading);
     return {
-      strategy: 'FOCUS_TARGET',
+      strategy: useCutoff ? 'CUT_OFF' : 'FOCUS_TARGET',
       target: chosen.username,
       gearGoal: 'none',
-      reason: `Locking onto ${chosen.username} at ${Math.round(chosen.distance)}m.`,
+      aggression: b.health >= 14 ? 'aggressive' : 'balanced',
+      reason: useCutoff
+        ? `Cutting off ${chosen.username} fleeing ${chosen.heading} at ${Math.round(chosen.distance)}m.`
+        : `Locking onto ${chosen.username} at ${Math.round(chosen.distance)}m.`,
       taunt: null
     };
   }
 
-  // Portal sighting
   const portalRunner = tracked.find(r => r.lastPortal);
   if (portalRunner) {
     return {
       strategy: 'AMBUSH_PORTAL',
       target: portalRunner.username,
       gearGoal: 'none',
+      aggression: 'aggressive',
       reason: `${portalRunner.username} used a portal; pushing through.`,
       taunt: null
     };
   }
 
-  // No runner visible: if we have zero weapon, briefly gear up, otherwise actively search!
   if (b.weaponRank < 3 && b.secondsSinceStart < 90) {
     return {
       strategy: 'GEAR_UP',
       target: tracked[0]?.username || null,
       gearGoal: 'stone',
+      aggression: 'balanced',
       reason: 'No runner in sight; grabbing stone tools before sweeping area.',
       taunt: null
     };
@@ -193,6 +216,7 @@ export function decideFallback(snapshot) {
     strategy: 'SEARCH_AREA',
     target: tracked[0]?.username || null,
     gearGoal: b.weaponRank < 4 ? 'iron' : 'none',
+    aggression: 'aggressive',
     reason: tracked[0]
       ? `Pursuing ${tracked[0].username}'s last known trail (${tracked[0].heading || 'unknown dir'}).`
       : 'Sweeping area to locate runners.',
@@ -200,33 +224,36 @@ export function decideFallback(snapshot) {
   };
 }
 
-const SYSTEM_PROMPT = `You are the tactical brain of a Minecraft Manhunt Terminator bot hunting 2 human runners.
-Choose the highest-value macro strategy based on the live game snapshot.
-Reply with ONLY valid JSON (no markdown, no explanation outside JSON) matching this schema:
+const SYSTEM_PROMPT = `You are the tactical AI brain of a Minecraft Manhunt Terminator bot hunting 2 human runners.
+Analyze the live game snapshot + recent tactical history and output ONLY a valid JSON object:
 {
-  "strategy": "HUNT_NEAREST" | "FOCUS_TARGET" | "GEAR_UP" | "SEARCH_AREA" | "AMBUSH_PORTAL" | "RETREAT_AND_REGROUP",
+  "strategy": "HUNT_NEAREST" | "FOCUS_TARGET" | "CUT_OFF" | "GEAR_UP" | "SEARCH_AREA" | "AMBUSH_PORTAL" | "RETREAT_AND_REGROUP",
   "target": "&lt;runner username or null&gt;",
   "gearGoal": "none" | "stone" | "iron" | "food" | "blocks",
+  "aggression": "aggressive" | "balanced" | "cautious",
   "reason": "<max 15 words tactical reason>",
   "taunt": "<optional short playful trash-talk under 10 words, or null>"
 }
-Rules:
-- Never stay in GEAR_UP forever: if runners are nearby (<22m) or you already have stone/iron gear, HUNT or SEARCH.
-- Against 2 runners, isolate the closer, unshielded, or split-off runner using FOCUS_TARGET.
-- If health <= 7 and you have food while runners are close, pick RETREAT_AND_REGROUP.
-- If no runner is visible and you have at least a stone weapon, prefer SEARCH_AREA over GEAR_UP.
-- Keep taunt null most of the time (only include on big moments).`;
+Tactical Rules:
+1. NEVER stay in GEAR_UP forever: if a runner is within 24m, or you already have stone/iron gear, HUNT, CUT_OFF, or SEARCH.
+2. Against 2 runners, isolate the weaker, unshielded, or split-off runner using FOCUS_TARGET. If both gang up on you and your HP <= 10, pick cautious aggression or RETREAT_AND_REGROUP.
+3. Use CUT_OFF when a runner is 10-35m away and actively fleeing in a heading direction so you intercept ahead of them instead of trailing behind.
+4. Use AMBUSH_PORTAL whenever a runner entered a portal.
+5. If health <= 7 and you have food while runners are nearby, pick RETREAT_AND_REGROUP.
+6. Check recentMemory so you adapt and don't repeat stalled plans.
+7. Keep taunt null most of the time; only drop a funny short line on big moments (headstart ending, spotting a runner, portal ambush, close fight).`;
 
 export function createBrain(llmConfig = {}, { logger = console, fetchImpl = globalThis.fetch } = {}) {
   const providerCfg = resolveProviderConfig(llmConfig);
-  const intervalMs = Math.max(3000, Number(llmConfig.decisionIntervalMs) || 10000);
-  const timeoutMs = Math.max(1000, Number(llmConfig.timeoutMs) || 3500);
+  const intervalMs = Math.max(3000, Number(llmConfig.decisionIntervalMs) || 8000);
+  const timeoutMs = Math.max(1000, Number(llmConfig.timeoutMs) || 4000);
   const enableTaunts = llmConfig.enableTaunts !== false;
 
   let lastDecision = {
     strategy: 'HUNT_NEAREST',
     target: null,
     gearGoal: 'none',
+    aggression: 'balanced',
     reason: 'Initial hunt directive.',
     taunt: null,
     source: 'fallback',
@@ -237,16 +264,27 @@ export function createBrain(llmConfig = {}, { logger = console, fetchImpl = glob
   let inFlight = false;
   let forcedTarget = null;
   let consecutiveFailures = 0;
+  let useFallbackModelUntil = 0;
+  const recentMemory = []; // ring buffer of up to 6 tactical notes
+
+  function recordMemory(note) {
+    if (!note) return;
+    recentMemory.push({ at: Date.now(), note: String(note).slice(0, 120) });
+    if (recentMemory.length > 6) recentMemory.shift();
+  }
 
   if (llmConfig.enabled && !providerCfg.ready) {
     logger.log(
       `[brain] LLM enabled (${providerCfg.provider}) but missing API key/URL; using built-in tactical fallback.`
     );
   } else if (providerCfg.ready) {
-    logger.log(`[brain] LLM strategic brain active: ${providerCfg.provider} (${providerCfg.model})`);
+    logger.log(
+      `[brain] LLM strategic brain active: ${providerCfg.provider} (${providerCfg.model}` +
+      (providerCfg.fallbackModel ? `, fallback=${providerCfg.fallbackModel}` : '') + ')'
+    );
   }
 
-  async function callLlm(snapshot) {
+  async function requestModel(modelName, payloadSnapshot) {
     const headers = { 'Content-Type': 'application/json' };
     if (providerCfg.apiKey) {
       headers.Authorization = `Bearer ${providerCfg.apiKey}`;
@@ -257,14 +295,17 @@ export function createBrain(llmConfig = {}, { logger = console, fetchImpl = glob
     }
 
     const body = {
-      model: providerCfg.model,
+      model: modelName,
       temperature: 0.25,
-      max_tokens: 140,
+      max_tokens: 160,
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: JSON.stringify(snapshot) }
+        { role: 'user', content: JSON.stringify(payloadSnapshot) }
       ]
     };
+    if (providerCfg.supportsJsonMode) {
+      body.response_format = { type: 'json_object' };
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -276,14 +317,44 @@ export function createBrain(llmConfig = {}, { logger = console, fetchImpl = glob
         signal: controller.signal
       });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        const err = new Error(`HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
       }
       const data = await res.json();
       const text = data?.choices?.[0]?.message?.content || '';
-      const runnerNames = (snapshot.runners || []).map(r => r.username);
+      const runnerNames = (payloadSnapshot.runners || []).map(r => r.username);
       return parseBrainResponse(text, runnerNames);
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  async function callLlm(snapshot) {
+    const now = Date.now();
+    const enriched = {
+      ...snapshot,
+      recentMemory: recentMemory.map(m => `${Math.round((now - m.at) / 1000)}s ago: ${m.note}`)
+    };
+
+    const primaryModel = (providerCfg.fallbackModel && now < useFallbackModelUntil)
+      ? providerCfg.fallbackModel
+      : providerCfg.model;
+
+    try {
+      const parsed = await requestModel(primaryModel, enriched);
+      if (parsed) return { parsed, modelUsed: primaryModel };
+      throw new Error('Unparseable LLM JSON');
+    } catch (err) {
+      // On rate limit (429) or transient failure, fail over to the fast fallback model (e.g. llama-3.1-8b-instant)
+      if (providerCfg.fallbackModel && primaryModel !== providerCfg.fallbackModel) {
+        if (err.status === 429) {
+          useFallbackModelUntil = Date.now() + 60000;
+        }
+        const parsed = await requestModel(providerCfg.fallbackModel, enriched);
+        if (parsed) return { parsed, modelUsed: providerCfg.fallbackModel };
+      }
+      throw err;
     }
   }
 
@@ -297,15 +368,12 @@ export function createBrain(llmConfig = {}, { logger = console, fetchImpl = glob
     };
   }
 
-  /**
-   * Non-blocking tactical refresh. Always returns immediately; updates
-   * `currentDecision` in the background when LLM responds (or synchronously
-   * via heuristic fallback when LLM is off).
-   */
   function maybeThink(snapshot, { urgent = false, onTaunt = null } = {}) {
     const now = Date.now();
+    if (snapshot.event) {
+      recordMemory(`Event: ${snapshot.event}`);
+    }
 
-    // Always keep fallback fresh if LLM isn't enabled/ready
     if (!providerCfg.ready) {
       if (urgent || now - lastDecision.updatedAt >= 2000) {
         const fb = applyForcedTarget(decideFallback(snapshot));
@@ -314,9 +382,8 @@ export function createBrain(llmConfig = {}, { logger = console, fetchImpl = glob
       return lastDecision;
     }
 
-    // Back off slightly if free tier rate-limits or fails
     const effectiveInterval = consecutiveFailures >= 3 ? intervalMs * 3 : intervalMs;
-    const minUrgentGap = 3000;
+    const minUrgentGap = 2500;
     if (inFlight) return lastDecision;
     if (urgent ? (now - lastCallAt < minUrgentGap) : (now - lastCallAt < effectiveInterval)) {
       return lastDecision;
@@ -326,16 +393,16 @@ export function createBrain(llmConfig = {}, { logger = console, fetchImpl = glob
     lastCallAt = now;
 
     callLlm(snapshot)
-      .then(parsed => {
-        if (!parsed) {
-          throw new Error('Unparseable LLM JSON');
-        }
+      .then(({ parsed, modelUsed }) => {
         consecutiveFailures = 0;
         const next = applyForcedTarget(parsed);
-        lastDecision = { ...next, source: `llm:${providerCfg.model}`, updatedAt: Date.now() };
-        logger.log(`[brain] ${lastDecision.strategy} target=${lastDecision.target || 'any'} | ${lastDecision.reason}`);
+        lastDecision = { ...next, source: `llm:${modelUsed}`, updatedAt: Date.now() };
+        recordMemory(`${next.strategy}(${next.target || 'any'}) - ${next.reason}`);
+        logger.log(
+          `[brain:${modelUsed}] ${lastDecision.strategy} (${lastDecision.aggression}) target=${lastDecision.target || 'any'} | ${lastDecision.reason}`
+        );
 
-        if (enableTaunts && next.taunt && onTaunt && Date.now() - lastTauntAt > 35000) {
+        if (enableTaunts && next.taunt && onTaunt && Date.now() - lastTauntAt > 30000) {
           lastTauntAt = Date.now();
           onTaunt(next.taunt);
         }
@@ -359,17 +426,19 @@ export function createBrain(llmConfig = {}, { logger = console, fetchImpl = glob
     forcedTarget = username || null;
     if (forcedTarget) {
       lastDecision = applyForcedTarget(lastDecision);
+      recordMemory(`Owner locked target: ${forcedTarget}`);
     }
   }
 
   function getSummary() {
     const ageSec = lastDecision.updatedAt ? Math.round((Date.now() - lastDecision.updatedAt) / 1000) : 0;
-    return `[${lastDecision.source}] ${lastDecision.strategy} | target=${lastDecision.target || 'auto'} | ${lastDecision.reason} (${ageSec}s ago)`;
+    return `[${lastDecision.source}] ${lastDecision.strategy} (${lastDecision.aggression || 'balanced'}) | target=${lastDecision.target || 'auto'} | ${lastDecision.reason} (${ageSec}s ago)`;
   }
 
   return {
     maybeThink,
     setForcedTarget,
+    recordMemory,
     getSummary,
     get currentDecision() { return lastDecision; },
     get isLlmReady() { return providerCfg.ready; }
