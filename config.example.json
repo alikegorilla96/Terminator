@@ -1,0 +1,10 @@
+{
+  "host": "your-server.aternos.me",
+  "port": 25565,
+  "version": false,
+  "username": "BotUsername",
+  "auth": "microsoft",
+  "runners": ["Runner1", "Runner2"],
+  "headStartSeconds": 30,
+  "owner": "Runner1"
+}
