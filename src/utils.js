@@ -41,6 +41,14 @@ export const SCAFFOLD_NAMES = new Set([
 ]);
 export const FUEL_PRIORITY = ['coal', 'charcoal', ...PLANK_NAMES, ...LOG_NAMES, 'stick'];
 
+export const HAZARD_BLOCKS = new Set([
+  'lava', 'flowing_lava', 'fire', 'soul_fire', 'magma_block', 'cactus', 'sweet_berry_bush', 'powder_snow'
+]);
+
+export const LIQUID_BLOCKS = new Set([
+  'water', 'flowing_water', 'lava', 'flowing_lava'
+]);
+
 export function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -56,6 +64,29 @@ export function isLog(name) {
 
 export function isPlank(name) {
   return PLANK_NAMES.has(name);
+}
+
+export function isHazardBlock(block) {
+  return Boolean(block && HAZARD_BLOCKS.has(block.name));
+}
+
+export function isLiquidBlock(block) {
+  return Boolean(block && LIQUID_BLOCKS.has(block.name));
+}
+
+export function posKey(pos) {
+  return `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+}
+
+/**
+ * Safely clears a control state without ever releasing 'jump' while swimming in water.
+ */
+export function safeClearControl(bot, control) {
+  if (!bot?.setControlState) return;
+  if (control === 'jump' && bot.entity?.isInWater) return;
+  try {
+    bot.setControlState(control, false);
+  } catch {}
 }
 
 export function countItems(bot, matcher) {
@@ -90,6 +121,52 @@ export function hasFood(bot) {
 
 export function countScaffoldBlocks(bot) {
   return countItems(bot, item => SCAFFOLD_NAMES.has(item.name));
+}
+
+export function getGearStatus(bot) {
+  const sword = bestItem(bot, /_sword$/);
+  const axe = bestItem(bot, /_axe$/);
+  const pick = bestItem(bot, /_pickaxe$/);
+  const weaponRank = Math.max(itemScore(sword?.name), itemScore(axe?.name));
+  const pickRank = itemScore(pick?.name);
+
+  let armorPieces = 0;
+  let ironPlusArmor = 0;
+  const slots = ['helmet', 'chestplate', 'leggings', 'boots'];
+  for (const slot of slots) {
+    const regex = new RegExp(`_${slot}$`);
+    const eq = (bot.entity?.equipment || []).find(e => e && regex.test(e.name));
+    const inv = bestItem(bot, regex);
+    const rank = Math.max(itemScore(eq?.name), itemScore(inv?.name));
+    if (rank > 0) armorPieces += 1;
+    if (rank >= 4) ironPlusArmor += 1;
+  }
+
+  const hasShield = Boolean(
+    findItems(bot, 'shield')[0] || bot.inventory?.slots?.[45]?.name === 'shield'
+  );
+  const hasWater = countItems(bot, 'water_bucket') > 0;
+  const hasBow = countItems(bot, i => i.name === 'bow' || i.name === 'crossbow') > 0 &&
+    countItems(bot, i => /arrow$/.test(i.name)) > 0;
+  const foodCount = countItems(bot, FOOD_REGEX);
+  const blocksCount = countScaffoldBlocks(bot);
+
+  return {
+    sword: sword?.name || 'none',
+    axe: axe?.name || 'none',
+    pick: pick?.name || 'none',
+    weaponRank,
+    pickRank,
+    armorPieces,
+    ironPlusArmor,
+    hasShield,
+    hasWater,
+    hasBow,
+    foodCount,
+    blocksCount,
+    isCombatReady: weaponRank >= 3 && foodCount >= 2,
+    isWellGeared: weaponRank >= 4 && ironPlusArmor >= 2 && hasShield
+  };
 }
 
 export async function equipBestToolForBlock(bot, block) {
@@ -140,7 +217,10 @@ export async function placeItemNearBot(bot, itemName) {
   try {
     await bot.equip(item, 'hand');
     await bot.placeBlock(ground, UP);
-    return bot.blockAt(ground.position.plus(UP));
+    const placedPos = ground.position.plus(UP);
+    if (!bot._placedBlocks) bot._placedBlocks = new Set();
+    bot._placedBlocks.add(posKey(placedPos));
+    return bot.blockAt(placedPos);
   } catch {
     return null;
   }
@@ -183,6 +263,7 @@ export function loadConfig(configUrl) {
   }
 
   const { host, port } = parseHostAndPort(raw.host, raw.port);
+  const rawLlm = raw.llm && typeof raw.llm === 'object' ? raw.llm : {};
 
   return {
     version: false,
@@ -190,12 +271,25 @@ export function loadConfig(configUrl) {
     headStartSeconds: 30,
     owner: raw.runners[0],
     gatherDuringHeadStart: true,
-    combatRange: 20,
+    combatRange: 16,
     retreatHealth: 6,
     chatAnnouncements: true,
+    sprintJump: true,
+    trackTimeoutMs: 60000,
+    searchRadius: 120,
     ...raw,
     host,
-    port
+    port,
+    llm: {
+      enabled: false,
+      provider: 'groq',
+      model: 'llama-3.1-8b-instant',
+      apiKey: '',
+      baseUrl: '',
+      decisionIntervalMs: 10000,
+      timeoutMs: 3500,
+      enableTaunts: true,
+      ...rawLlm
+    }
   };
 }
-
