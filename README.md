@@ -1,51 +1,30 @@
-# Manhunt Terminator Bot (v2.1)
+# Minecraft Manhunt Terminator (v4)
 
-Mineflayer Manhunt hunter bot built to hunt **2+ runners** on Minecraft Java Edition (including Aternos servers). Features multi-runner trail tracking, real sprint-jumping, water-stuck rescue, upgraded PvP (crit-hops, W-tap, offhand shield blocking, axe shield-break), MLG water clutches, and an optional **free/small LLM strategic brain**.
+Mineflayer `4.39.1` hunter bot for Minecraft Java `1.21.11` (Paper / Aternos) designed to hunt **2 human runners**.
 
-## What Was Fixed & Added
+## Key Features
+- **Paper 1.21.11 Hitbox Fix (`#3913`)**: Prevents server rubberbanding on hills, water exits, and sprint-jumps.
+- **True 1.13–1.21.11 Sprint-Swimming**: Bypasses pathfinder on open water to dive and sprint-swim at ~5.6 m/s with an 8s breath guard (`#4212` safe).
+- **Working Boat Crafting & Packet Steering (`#4222`)**: Crafts boats from matching wood species, places & mounts them across wide water, and steers via a 50ms `steer_boat` + `vehicle_move` packet loop.
+- **1v2 PvP Combat FSM**: Hard handoff to manual PvP within 5m, true non-sprint 1.5× falling crits, W-tap knockback resets, axe shield-breaks with 5s `entity_status: 30` disable tracking, 1v2 anti-sandwich escape, and offhand-safe auto-eat.
+- **Smart Gearing Balance**: Deterministic 0–100 `gearScore` ensures starter stone tools, shield-first iron upgrades, wall-clock smelting (`#4217` safe), water bucket MLG clutch, and food without mining forever.
+- **Sensory Tracking & Portals**: Tracks runner escape headings, `sound_effect` packets, live mining progress, placed clue blocks (with village suppression), and 4s Nether portal crossing.
+- **2026 Groq Free-Tier Strategic Brain**: Rotates `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`, and `openai/gpt-oss-120b` (300 RPD combined) with strict JSON schema decoding and instant heuristic fallback.
+- **Aternos-Safe In-Game Chat Reporter**: Sends status updates to both PowerShell and Minecraft chat with 2.2s spacing, 3/10s + 18/60s caps, and dedup.
 
-- **Actually Chases After the 30s Head Start**: Passively tracks both runners' positions and escape headings during the head start, aborts gathering the instant the head start ends, and runs a 4-stage pursuit (**Portal -> Last Known Pos -> Escape Heading Extrapolation -> Player Clues [torches/tables/furnaces] -> Expanding Spiral Search**) so it never gets stuck mining forever.
-- **No More Getting Stuck in Water**: Holds buoyancy (`jump`) continuously while in water, never lets combat/chase clear `jump` while swimming, raises pathfinder `liquidCost`, and runs a dedicated water-escape maneuver (digs riverbank steps or swims directly to the nearest dry shore).
-- **Real Sprint-Jumping**: Actively sprint-jumps during chase, search, and combat close-in whenever headroom and footing ahead are safe (avoids lava, cliffs, and low-ceiling rubberbanding).
-- **Free/Small LLM Strategic Brain (`src/brain.js`)**: Runs asynchronously in the background (never lags PvP or MLG clutches) to make big decisions between two runners (`FOCUS_TARGET`, `HUNT_NEAREST`, `GEAR_UP`, `SEARCH_AREA`, `AMBUSH_PORTAL`, `RETREAT_AND_REGROUP`) with optional playful taunts and an automatic zero-setup heuristic fallback.
+## Setup
+1. `npm install`
+2. Copy `config.example.json` to `config.json` and fill in your server host, runners, and Groq API key (`config.json` is gitignored).
+3. `npm run check && npm test`
+4. `npm start`
 
-## Install & Run
-
-Requires **Node.js 22 or newer**.
-
-For Microsoft authentication, use a separate Minecraft account for the bot if you want to play at the same time. Set `username` to that account's exact Minecraft name. The bot stores its sign-in cache in the ignored `.auth-cache/` folder.
-
-```sh
-cp config.example.json config.json
-# Edit config.json with your Aternos host, version, username, runners, and owner
-npm install
-npm test
-npm start
-```
-
-## Optional: Enable the Free LLM Brain
-
-The LLM is disabled in the sample config. To enable Groq, set `llm.enabled` to `true`, use `llama-3.3-70b-versatile` with `llama-3.1-8b-instant` as fallback, and add your key to the local, gitignored `config.json` or set `GROQ_API_KEY` in the environment. Never put an API key in a committed file.
-
-When enabled, the selected service receives the game snapshot, including runner names and positions. If the LLM is disabled, unconfigured, or unavailable, the bot uses its built-in tactical fallback.
-
-Other provider examples:
-
-| Provider | Model Example | Cost | Setup |
-| :--- | :--- | :--- | :--- |
-| **`groq`** (recommended, fastest) | `llama-3.3-70b-versatile` | Free tier | Get key at `console.groq.com`, set `GROQ_API_KEY` env var or `llm.apiKey` |
-| **`gemini`** | `gemini-2.5-flash-lite` | Free tier | Get key at `aistudio.google.com`, set `GEMINI_API_KEY` env var or `llm.apiKey` |
-| **`ollama`** (100% local) | `llama3.2:3b` or `qwen2.5:3b` | Free, no key | Run `ollama pull llama3.2:3b` locally |
-| **`openrouter`** | `meta-llama/llama-3.2-3b-instruct:free` | Free tier | Get key at `openrouter.ai`, set `OPENROUTER_API_KEY` or `llm.apiKey` |
-
-If an API call times out or rate-limits, the bot falls back to the configured smaller Groq model and then to its built-in tactical fallback.
-
-## In-Game Commands (Owner Only)
-
-- `!start` — Starts the Manhunt (`headStartSeconds` head start, then hunts).
-- `!stop` — Stops hunting and clears active goals.
-- `!status` — Reports current mode, runner distances, or active search stage.
-- `!gear` — Reports health, food, weapons, armor, shield, and water bucket status.
-- `!brain` — Shows the LLM brain's current strategy, target, and reasoning.
-- `!hunt <player|auto>` — Locks onto a specific runner or returns to automatic targeting.
-- `!help` — Lists available commands.
+## In-Game Commands
+- `!start [seconds]` — Start the manhunt (default 30s head start)
+- `!stop` — Pause the bot
+- `!status` — Print mode, HP, food, gearScore, and runner distances
+- `!gear` — Print detailed equipment & inventory summary
+- `!brain` — Print active Groq model, quota, strategy, and lock timer
+- `!hunt <player|auto>` — Lock onto a specific runner or return to auto
+- `!gearup [stone|iron|shield|boat|food]` — Force a gear upgrade cycle
+- `!verbose on|off` — Toggle detailed in-game chat updates
+- `!help` — List commands
