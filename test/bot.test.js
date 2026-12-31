@@ -1,13 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createChatReporter, getGearStatus, parseHostAndPort, parseKickReason, sanitizeChatText } from '../src/utils.js';
+import { createChatReporter, findOnlinePlayer, getGearStatus, parseHostAndPort, parseKickReason, sanitizeChatText, stopPathfinder } from '../src/utils.js';
 import { buildGroqModelParams, createBrain, decideFallback, parseBrainResponse, resolveProviderConfig } from '../src/brain.js';
 
 test('parseHostAndPort, sanitizeChatText, and parseKickReason work cleanly', () => {
   assert.deepEqual(parseHostAndPort('myserver.aternos.me:41234', null), { host: 'myserver.aternos.me', port: 41234 });
   assert.equal(sanitizeChatText('§cHello\nworld§a!', 20), 'Hello world!');
   assert.equal(parseKickReason({ translate: 'multiplayer.disconnect.kicked', extra: [{ text: 'Spam' }] }), 'multiplayer.disconnect.kicked Spam');
+});
+
+test('findOnlinePlayer matches Java usernames case-insensitively and stopPathfinder clears goal + stops', () => {
+  const found = findOnlinePlayer({ players: { RunnerOne: { username: 'RunnerOne' } } }, 'runnerone');
+  assert.equal(found?.username, 'RunnerOne');
+  let cleared = false, stopped = false;
+  stopPathfinder({ pathfinder: { setGoal(g) { cleared = g === null; }, stop() { stopped = true; } } });
+  assert.equal(cleared, true);
+  assert.equal(stopped, true);
 });
 
 test('createChatReporter deduplicates normal logs but preserves countdowns when dedup:false', () => {
