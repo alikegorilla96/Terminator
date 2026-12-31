@@ -147,7 +147,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     // Climbing onto shore
     if (isSolid(aheadFoot) && !isSolid(aheadHead)) {
       if (!inSwim) { bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.(); inSwim = true; }
-      bot.look(Math.atan2(-dx, -dz), 0.05, true).catch(() => {});
+      bot.look(Math.atan2(-dx, -dz), 0.05, false).catch(() => {});
       bot.setControlState('forward', true);
       bot.setControlState('sprint', true);
       bot.setControlState('jump', true);
@@ -164,13 +164,13 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
 
     const yaw = Math.atan2(-dx, -dz);
     if (now < surfaceUntil) {
-      bot.look(yaw, 0.45, true).catch(() => {});
+      bot.look(yaw, 0.45, false).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', false); bot.setControlState('jump', true);
     } else if (!headUnder && isWater(bot.blockAt(pos.offset(0, -0.5, 0)))) {
-      bot.look(yaw, -0.28, true).catch(() => {});
+      bot.look(yaw, -0.28, false).catch(() => {});
       bot.setControlState('jump', false); bot.setControlState('forward', true); bot.setControlState('sprint', true);
     } else {
-      bot.look(yaw, isSolid(bot.blockAt(pos.offset(0, 1.5, 0))) ? -0.1 : 0, true).catch(() => {});
+      bot.look(yaw, isSolid(bot.blockAt(pos.offset(0, 1.5, 0))) ? -0.1 : 0, false).catch(() => {});
       bot.setControlState('jump', false); bot.setControlState('forward', true); bot.setControlState('sprint', true);
     }
     return true;
@@ -240,7 +240,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.();
     try {
       await bot.equip(item, 'hand');
-      await bot.lookAt(wb.position.offset(0.5, 1.0, 0.5), true);
+      await bot.lookAt(wb.position.offset(0.5, 1.0, 0.5), false);
       try { await Promise.race([bot.placeEntity(wb, UP), sleep(2200).then(() => { throw new Error('t'); })]); }
       catch { bot.activateItem(); }
       await sleep(320);
