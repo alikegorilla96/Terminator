@@ -173,7 +173,8 @@ export function loadConfig(configUrl) {
       'Missing config.json! Copy config.example.json to config.json and fill in your server details.'
     );
   }
-  const raw = JSON.parse(fs.readFileSync(configUrl, 'utf8'));
+  const text = fs.readFileSync(configUrl, 'utf8').replace(/^\uFEFF/, '');
+  const raw = JSON.parse(text);
   if (!raw.host || !raw.username) {
     throw new Error('config.json must include at least "host" and "username".');
   }
@@ -197,3 +198,4 @@ export function loadConfig(configUrl) {
     port
   };
 }
+
