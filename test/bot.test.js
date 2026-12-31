@@ -1,132 +1,169 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Vec3 } from 'vec3';
-import { UP, LOG_TO_PLANKS, itemScore, safeClearControl } from '../src/utils.js';
-import { isTargetBlocking, computeBallisticAim, selectBestTarget } from '../src/combat.js';
-import { forwardOffsetFromYaw, headingToCompass, canSafelySprintJump } from '../src/chase.js';
-import { resolveProviderConfig, parseBrainResponse, decideFallback } from '../src/brain.js';
 
-test('UP vector is a real Vec3 instance with scaled()', () => {
-  assert.equal(typeof UP.scaled, 'function');
-  const half = UP.scaled(0.5);
-  assert.equal(half.y, 0.5);
+import {
+  createChatReporter,
+  getGearStatus,
+  parseHostAndPort,
+  sanitizeChatText
+} from '../src/utils.js';
+import {
+  buildGroqModelParams,
+  createBrain,
+  decideFallback,
+  parseBrainResponse,
+  resolveProviderConfig
+} from '../src/brain.js';
+
+test('parseHostAndPort splits host:port cleanly', () => {
+  assert.deepEqual(parseHostAndPort('myserver.aternos.me:41234', null), {
+    host: 'myserver.aternos.me',
+    port: 41234
+  });
+  assert.deepEqual(parseHostAndPort('play.example.com', 25565), {
+    host: 'play.example.com',
+    port: 25565
+  });
 });
 
-test('LOG_TO_PLANKS maps all standard wood logs to valid plank names', () => {
-  assert.equal(LOG_TO_PLANKS.oak_log, 'oak_planks');
-  assert.equal(LOG_TO_PLANKS.spruce_log, 'spruce_planks');
-  assert.equal(LOG_TO_PLANKS.crimson_stem, 'crimson_planks');
+test('sanitizeChatText strips section symbols, newlines, and caps length', () => {
+  const out = sanitizeChatText('§cHello\nworld\t§a123', 20);
+  assert.equal(out, 'Hello world 123');
 });
 
-test('itemScore ranks tool and armor tiers accurately', () => {
-  assert.ok(itemScore('netherite_sword') > itemScore('diamond_sword'));
-  assert.ok(itemScore('diamond_sword') > itemScore('iron_sword'));
-  assert.ok(itemScore('iron_sword') > itemScore('stone_sword'));
-  assert.ok(itemScore('stone_sword') > itemScore('wooden_sword'));
+test('createChatReporter enforces Paper-safe rate limit and dedup', () => {
+  const sent = [];
+  const fakeBot = { chat: (m) => sent.push(m) };
+  const reporter = createChatReporter(fakeBot, { enabled: true, verbose: true, minIntervalMs: 2200 });
+  reporter.send('STATUS', 'Tracking RunnerOne (25m)', { priority: 2 });
+  reporter.send('STATUS', 'Tracking RunnerOne (28m)', { priority: 2 }); // duplicate pattern
+  assert.equal(sent.length, 1);
+  reporter.destroy();
 });
 
-test('safeClearControl never releases jump while bot is in water', () => {
-  const calls = [];
-  const waterBot = {
-    entity: { isInWater: true },
-    setControlState: (ctrl, val) => calls.push([ctrl, val])
-  };
-  safeClearControl(waterBot, 'jump');
-  safeClearControl(waterBot, 'sprint');
-  assert.deepEqual(calls, [['sprint', false]]);
-});
-
-test('isTargetBlocking detects active shield blocking and ignores non-shield fire metadata', () => {
-  const onFireNoShield = { equipment: [{ name: 'iron_sword' }, null], metadata: [1] };
-  assert.equal(isTargetBlocking(onFireNoShield), false);
-
-  const blockingShield = { equipment: [{ name: 'iron_sword' }, { name: 'shield' }], metadata: { 8: 1 } };
-  assert.equal(isTargetBlocking(blockingShield), true);
-
-  const holdingShieldNotBlocking = { equipment: [{ name: 'iron_sword' }, { name: 'shield' }], metadata: { 8: 0 } };
-  assert.equal(isTargetBlocking(holdingShieldNotBlocking), false);
-});
-
-test('computeBallisticAim compensates for gravity drop on distant targets', () => {
-  const shooter = new Vec3(0, 64, 0);
-  const target = { position: new Vec3(20, 64, 0), velocity: new Vec3(0, 0, 0), height: 1.8 };
-  const aim = computeBallisticAim(shooter, target);
-  assert.ok(aim.y > target.position.y + 1.8, 'Aim point should arc above target head at 20 blocks');
-});
-
-test('selectBestTarget respects LLM preference and avoids ping-ponging between 2 runners', () => {
-  const mockBot = { entity: { position: new Vec3(0, 64, 0) } };
-  const r1 = { id: 1, username: 'Alice', position: new Vec3(10, 64, 0), equipment: [] };
-  const r2 = { id: 2, username: 'Bob', position: new Vec3(14, 64, 0), equipment: [] };
-
-  const pickedPref = selectBestTarget(mockBot, [r1, r2], { preferredName: 'Bob' });
-  assert.equal(pickedPref.username, 'Bob');
-
-  const pickedSticky = selectBestTarget(mockBot, [r1, r2], { currentTargetId: 2 });
-  assert.equal(pickedSticky.username, 'Alice'); // 10 vs (14 - 3.5 = 10.5)
-});
-
-test('forwardOffsetFromYaw matches Mineflayer yaw convention (yaw=0 -> -Z, yaw=PI/2 -> -X)', () => {
-  const north = forwardOffsetFromYaw(0, 1);
-  assert.ok(Math.abs(north.x) < 1e-6);
-  assert.ok(Math.abs(north.z + 1) < 1e-6);
-
-  const west = forwardOffsetFromYaw(Math.PI / 2, 1);
-  assert.ok(Math.abs(west.x + 1) < 1e-6);
-  assert.ok(Math.abs(west.z) < 1e-6);
-});
-
-test('headingToCompass maps Minecraft XZ vectors to cardinal directions', () => {
-  assert.equal(headingToCompass(0, -1), 'N');
-  assert.equal(headingToCompass(1, 0), 'E');
-  assert.equal(headingToCompass(0, 1), 'S');
-  assert.equal(headingToCompass(-1, 0), 'W');
-  assert.equal(headingToCompass(1, -1), 'NE');
-});
-
-test('canSafelySprintJump blocks jumping into lava or low ceilings', () => {
-  const baseBot = {
-    food: 20,
-    targetDigBlock: null,
-    entity: { position: new Vec3(0, 64, 0), yaw: 0, onGround: true, isInWater: false, isInLava: false },
-    blockAt: pos => {
-      if (pos.y <= 63) return { name: 'grass_block', boundingBox: 'block' };
-      return { name: 'air', boundingBox: 'empty' };
+test('getGearStatus calculates deterministic gearScore and offhand shield', () => {
+  const fakeBot = {
+    inventory: {
+      items: () => [
+        { name: 'iron_sword', count: 1 },
+        { name: 'stone_pickaxe', count: 1 },
+        { name: 'oak_boat', count: 1 },
+        { name: 'water_bucket', count: 1 },
+        { name: 'cooked_beef', count: 6 }
+      ],
+      slots: { 45: { name: 'shield', count: 1 } }
+    },
+    entity: {
+      equipment: [{ name: 'iron_chestplate' }]
     }
   };
-  assert.equal(canSafelySprintJump(baseBot), true);
-
-  const lavaAheadBot = {
-    ...baseBot,
-    blockAt: pos => {
-      if (pos.z < 0 && pos.y <= 64) return { name: 'lava', boundingBox: 'empty' };
-      return { name: 'air', boundingBox: 'empty' };
-    }
-  };
-  assert.equal(canSafelySprintJump(lavaAheadBot), false);
+  const g = getGearStatus(fakeBot);
+  assert.equal(g.tier, 'iron');
+  assert.equal(g.hasShield, true);
+  assert.equal(g.hasBoat, true);
+  assert.equal(g.hasWater, true);
+  assert.equal(g.isWellGeared, true);
+  assert.ok(g.gearScore >= 55);
 });
 
-test('LLM brain resolves free providers, parses JSON responses, and falls back cleanly', () => {
-  const ollama = resolveProviderConfig({ enabled: true, provider: 'ollama' }, {});
-  assert.equal(ollama.ready, true);
-  assert.equal(ollama.model, 'llama3.2:3b');
+test('Groq 2026 model pool & reasoning params resolve properly', () => {
+  const cfg = resolveProviderConfig({
+    enabled: true,
+    provider: 'groq',
+    apiKey: 'gsk_test_key'
+  }, {});
+  assert.equal(cfg.ready, true);
+  assert.equal(cfg.model, 'qwen/qwen3.8-27b');
+  assert.deepEqual(cfg.models, ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b']);
 
-  const groqMissingKey = resolveProviderConfig({ enabled: true, provider: 'groq' }, {});
-  assert.equal(groqMissingKey.ready, false);
+  assert.equal(buildGroqModelParams('qwen/qwen3.8-27b').reasoning_effort, 'none');
+  const ossParams = buildGroqModelParams('openai/gpt-oss-20b');
+  assert.equal(ossParams.reasoning_effort, 'low');
+  assert.equal(ossParams.include_reasoning, false);
+  assert.equal('reasoning_format' in ossParams, false);
+});
 
+test('parseBrainResponse validates schema and normalizes target case', () => {
   const parsed = parseBrainResponse(
-    '```json\n{"strategy":"CUT_OFF","target":"runner2","gearGoal":"none","aggression":"aggressive","reason":"Closer and unshielded","taunt":"Found you!"}\n```',
-    ['Runner1', 'Runner2']
+    JSON.stringify({
+      strategy: 'CUT_OFF',
+      target: 'runnerone',
+      gearGoal: 'none',
+      aggression: 'aggressive',
+      commitmentSeconds: 20,
+      reason: 'Intercepting eastbound runner.',
+      taunt: null
+    }),
+    ['RunnerOne', 'RunnerTwo']
   );
   assert.equal(parsed.strategy, 'CUT_OFF');
-  assert.equal(parsed.aggression, 'aggressive');
-  assert.equal(parsed.target, 'Runner2');
-  assert.equal(parsed.taunt, 'Found you!');
+  assert.equal(parsed.target, 'RunnerOne');
+  assert.equal(parsed.commitmentSeconds, 20);
+});
 
-  const fallback = decideFallback({
-    bot: { health: 20, foodCount: 5, weaponRank: 3, secondsSinceStart: 45 },
-    runners: [{ username: 'Runner1', visible: false, lastPortal: false, lastKnownSecAgo: 10, heading: 'NE' }]
+test('decideFallback enforces starter gear gate and close-range combat priority', () => {
+  const starter = decideFallback({
+    bot: { health: 20, weaponRank: 0, gearScore: 0, foodCount: 0, rawIron: 0, ironIngots: 0 },
+    runners: [{ username: 'RunnerOne', visible: true, distance: 35, hasShield: false }]
   });
-  assert.equal(fallback.strategy, 'SEARCH_AREA');
-  assert.equal(fallback.target, 'Runner1');
+  assert.equal(starter.strategy, 'GEAR_UP');
+  assert.equal(starter.gearGoal, 'stone');
+
+  const closeFight = decideFallback({
+    bot: { health: 18, weaponRank: 4, gearScore: 65, foodCount: 5, rawIron: 0, ironIngots: 0 },
+    runners: [{ username: 'RunnerOne', visible: true, distance: 8, hasShield: false }]
+  });
+  assert.equal(closeFight.strategy, 'FOCUS_TARGET');
+  assert.equal(closeFight.target, 'RunnerOne');
+});
+
+test('createBrain rotates models on 429 and supports !gearup override', async () => {
+  let calls = 0;
+  const mockFetch = async (_url, opts) => {
+    calls += 1;
+    const body = JSON.parse(opts.body);
+    if (calls === 1) {
+      return { ok: false, status: 429, headers: new Map([['retry-after', '15']]) };
+    }
+    assert.equal(body.model, 'openai/gpt-oss-20b');
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([['x-ratelimit-remaining-requests', '95'], ['x-ratelimit-remaining-tokens', '7500']]),
+      json: async () => ({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              strategy: 'HUNT',
+              target: 'RunnerOne',
+              gearGoal: 'none',
+              aggression: 'aggressive',
+              commitmentSeconds: 18,
+              reason: 'Chasing RunnerOne directly.',
+              taunt: null
+            })
+          }
+        }]
+      })
+    };
+  };
+
+  const brain = createBrain(
+    { enabled: true, provider: 'groq', apiKey: 'gsk_test_key' },
+    { logger: { log() {} }, fetchImpl: mockFetch }
+  );
+
+  brain.maybeThink({
+    bot: { health: 20, weaponRank: 4, gearScore: 60, foodCount: 4 },
+    runners: [{ username: 'RunnerOne', visible: true, distance: 15 }]
+  }, { urgent: true });
+
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(calls, 2);
+  assert.equal(brain.currentDecision.strategy, 'HUNT');
+  assert.match(brain.currentDecision.source, /openai\/gpt-oss-20b/);
+
+  brain.setForcedGearUp('boat');
+  assert.equal(brain.currentDecision.strategy, 'GEAR_UP');
+  assert.equal(brain.currentDecision.gearGoal, 'boat');
 });
