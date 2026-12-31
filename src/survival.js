@@ -2,6 +2,7 @@ import {
   UP,
   FOOD_REGEX,
   findItems,
+  getGearStatus,
   hasFood,
   sleep
 } from './utils.js';
@@ -48,8 +49,8 @@ export function installSurvival(bot, { collectBlock }) {
       return;
     }
 
-    // Case B: Falling from >= 3.5 blocks and approaching solid ground (1..3.5 blocks below)
-    if (vy >= -0.45 || fallStartY === null) return;
+    // Case B: Falling from >= 3.0 blocks and approaching solid ground (1..3 blocks below)
+    if (bot.entity.isInWater || vy >= -0.45 || fallStartY === null) return;
     const fallenSoFar = fallStartY - pos.y;
     if (fallenSoFar < 3.0) return;
 
@@ -138,7 +139,7 @@ export function installSurvival(bot, { collectBlock }) {
     }
   }
 
-  async function gather({ shouldAbort = () => false } = {}) {
+  async function gather({ shouldAbort = () => false, gearGoal = 'none' } = {}) {
     if (gathering || !bot.entity || bot.health <= 0) return false;
     gathering = true;
     try {
@@ -164,7 +165,7 @@ export function installSurvival(bot, { collectBlock }) {
       if (shouldAbort()) return false;
 
       // 5. Mine / chop / hunt the next needed resource
-      return await mineNextResource(bot, { collectBlock });
+      return await mineNextResource(bot, { collectBlock, shouldAbort, gearGoal });
     } catch (err) {
       bot.emit('botLog', `Gather error: ${err.message}`);
       return false;
@@ -174,13 +175,8 @@ export function installSurvival(bot, { collectBlock }) {
   }
 
   function getGearSummary() {
-    const sword = findItems(bot, /_sword$/)[0]?.name || 'none';
-    const axe = findItems(bot, /_axe$/)[0]?.name || 'none';
-    const pick = findItems(bot, /_pickaxe$/)[0]?.name || 'none';
-    const hasShield = Boolean(findItems(bot, 'shield')[0] || bot.inventory?.slots?.[45]?.name === 'shield');
-    const hasWater = findItems(bot, 'water_bucket').length > 0;
-    const foodCount = findItems(bot, FOOD_REGEX).reduce((n, i) => n + i.count, 0);
-    return `HP ${Math.round(bot.health)}/20 | Food ${Math.round(bot.food)}/20 (${foodCount} items) | ${sword}, ${axe}, ${pick} | Shield:${hasShield ? 'Y' : 'N'} Water:${hasWater ? 'Y' : 'N'}`;
+    const g = getGearStatus(bot);
+    return `HP ${Math.round(bot.health)}/20 | Food ${Math.round(bot.food)}/20 (${g.foodCount} items) | ${g.sword}, ${g.axe}, ${g.pick} | Armor:${g.armorPieces}/4 Shield:${g.hasShield ? 'Y' : 'N'} Water:${g.hasWater ? 'Y' : 'N'}`;
   }
 
   return {
