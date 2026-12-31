@@ -6,9 +6,11 @@ import {
   countItems,
   countScaffoldBlocks,
   equipBestToolForBlock,
+  hasBoat,
   isHazardBlock,
   isLiquidBlock,
   posKey,
+  recordBotBlockEdit,
   sleep
 } from './utils.js';
 import { hasArmorSlot, hasToolTier } from './crafting.js';
@@ -16,9 +18,8 @@ import { hasArmorSlot, hasToolTier } from './crafting.js';
 const { GoalNear } = pathfinderApi.goals;
 
 const PASSIVE_FOOD_MOBS = /^(cow|pig|sheep|chicken|rabbit)$/;
-const FAILED_BLOCK_TTL_MS = 60000;
+const FAILED_BLOCK_TTL_MS = 120000;
 
-// Per-bot failed-block blacklist so unreachable/underwater/lava-adjacent blocks are never retried endlessly
 function getFailedMap(bot) {
   if (!bot._failedMineBlocks) bot._failedMineBlocks = new Map();
   return bot._failedMineBlocks;
@@ -40,11 +41,14 @@ function blacklistBlock(bot, pos) {
   getFailedMap(bot).set(posKey(pos), Date.now() + FAILED_BLOCK_TTL_MS);
 }
 
+/**
+ * Checks all 6 neighbors before digging so we never flood ourselves with lava,
+ * dig into deep water, or stall on bedrock/unbreakable blocks.
+ */
 function isSafeToMine(bot, block) {
   if (!block || !block.position) return false;
   if (isBlockBlacklisted(bot, block.position)) return false;
 
-  // Skip blocks directly touching lava or submerged in water
   const offsets = [
     [0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]
   ];
@@ -53,22 +57,27 @@ function isSafeToMine(bot, block) {
     if (isHazardBlock(nb)) return false;
     if (dy === 1 && isLiquidBlock(nb)) return false;
   }
+  // Avoid overhead logs 4+ blocks above head (known collectBlock hang)
+  if (bot.entity && block.position.y > bot.entity.position.y + 3.5) return false;
   return true;
 }
 
 async function collectSingleBlock(bot, collectBlock, block, timeoutMs = 10000) {
   if (!block || !bot.entity) return false;
   await equipBestToolForBlock(bot, block);
+  recordBotBlockEdit(bot, block.position);
 
   if (collectBlock?.collect) {
     try {
       await Promise.race([
-        collectBlock.collect(block),
+        collectBlock.collect(block, { ignoreNoPath: false }),
         sleep(timeoutMs).then(() => { throw new Error('collect timeout'); })
       ]);
+      await pickupNearbyDrops(bot, 5);
       return true;
     } catch {
       bot.pathfinder?.setGoal(null);
+      try { bot.stopDigging?.(); } catch {}
     }
   }
 
@@ -81,30 +90,33 @@ async function collectSingleBlock(bot, collectBlock, block, timeoutMs = 10000) {
     const refreshed = bot.blockAt(block.position);
     if (refreshed && refreshed.name !== 'air' && bot.canDigBlock(refreshed)) {
       await equipBestToolForBlock(bot, refreshed);
-      await bot.dig(refreshed);
-      await sleep(200);
+      recordBotBlockEdit(bot, refreshed.position);
+      await Promise.race([bot.dig(refreshed), sleep(5000)]);
+      await pickupNearbyDrops(bot, 5);
       return true;
     }
   } catch {
     bot.pathfinder?.setGoal(null);
+    try { bot.stopDigging?.(); } catch {}
   }
 
   blacklistBlock(bot, block.position);
   return false;
 }
 
-export async function pickupNearbyDrops(bot, maxDistance = 8) {
+export async function pickupNearbyDrops(bot, maxDistance = 6) {
   const drops = Object.values(bot.entities || {}).filter(
     e => e && (e.name === 'item' || e.objectType === 'Item') && e.position &&
-      bot.entity.position.distanceTo(e.position) <= maxDistance
+      bot.entity.position.distanceTo(e.position) <= maxDistance &&
+      !isHazardBlock(bot.blockAt?.(e.position))
   );
   if (drops.length === 0) return false;
   drops.sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position));
   const drop = drops[0];
   try {
     await Promise.race([
-      bot.pathfinder.goto(new GoalNear(drop.position.x, drop.position.y, drop.position.z, 0)),
-      sleep(3500)
+      bot.pathfinder.goto(new GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8)),
+      sleep(2800)
     ]);
     return true;
   } catch {
@@ -129,10 +141,11 @@ export async function huntFood(bot, shouldAbort = () => false) {
       await sleep(250);
     }
   } finally {
+    bot.pvp?.forceStop?.();
     bot.pvp?.stop?.();
   }
   if (!prey.isValid && !shouldAbort()) {
-    await pickupNearbyDrops(bot, 8);
+    await pickupNearbyDrops(bot, 7);
   }
   return true;
 }
@@ -140,7 +153,7 @@ export async function huntFood(bot, shouldAbort = () => false) {
 export async function fillWaterBucket(bot) {
   if (countItems(bot, 'water_bucket') > 0 || countItems(bot, 'bucket') === 0) return false;
   const water = bot.findBlock({
-    matching: b => b.name === 'water' && b.metadata === 0,
+    matching: b => b?.name === 'water' && b.metadata === 0,
     maxDistance: 24
   });
   if (!water) return false;
@@ -172,32 +185,26 @@ export async function mineNextResource(bot, { collectBlock, shouldAbort = () => 
   const needsIronArmor = !hasArmorSlot(bot, 'chestplate', 4) || !hasArmorSlot(bot, 'leggings', 4) ||
     !hasArmorSlot(bot, 'helmet', 4) || !hasArmorSlot(bot, 'boots', 4);
   const needsIronGear = !hasIronPick || !hasToolTier(bot, 'sword', 4) || !hasToolTier(bot, 'axe', 4) ||
-    needsIronArmor || countItems(bot, 'shield') === 0;
+    needsIronArmor || (countItems(bot, 'shield') === 0 && bot.inventory?.slots?.[45]?.name !== 'shield');
 
-  // Prioritize food immediately if brain specifically requested food or we are low
-  if ((gearGoal === 'food' && countItems(bot, FOOD_REGEX) < 6) || countItems(bot, FOOD_REGEX) < 4) {
-    const hunted = await huntFood(bot, shouldAbort);
-    if (hunted) return true;
-  }
-  if (shouldAbort()) return false;
-
-  // 1. Opportunistic diamonds if bot already has an iron/diamond pickaxe
-  if (hasIronPick) {
-    const diamond = bot.findBlock({
-      matching: b => (b.name === 'diamond_ore' || b.name === 'deepslate_diamond_ore') && isSafeToMine(bot, b),
-      maxDistance: 24
+  // Chop wood immediately if boat requested
+  if (gearGoal === 'boat' && !hasBoat(bot) && totalWood < 8) {
+    const log = bot.findBlock({
+      matching: b => Boolean(b && LOG_NAMES.has(b.name) && isSafeToMine(bot, b)),
+      maxDistance: 44
     });
-    if (diamond) {
-      bot.emit('botLog', 'Mining diamond ore');
-      return collectSingleBlock(bot, collectBlock, diamond);
+    if (log) {
+      bot.emit('botLog', `Chopping ${log.name} for boat`);
+      return collectSingleBlock(bot, collectBlock, log);
     }
   }
 
-  // 2. Wood if we need starter wood or sticks/planks
-  if (totalWood < 12) {
+  // 1. Starter wood first (need logs before anything else)
+  const desiredWood = !hasBoat(bot) ? 16 : 12;
+  if (totalWood < (hasAnyPick ? desiredWood : 12)) {
     const log = bot.findBlock({
-      matching: b => LOG_NAMES.has(b.name) && isSafeToMine(bot, b),
-      maxDistance: 48
+      matching: b => Boolean(b && LOG_NAMES.has(b.name) && isSafeToMine(bot, b)),
+      maxDistance: 44
     });
     if (log) {
       bot.emit('botLog', `Chopping ${log.name}`);
@@ -205,11 +212,42 @@ export async function mineNextResource(bot, { collectBlock, shouldAbort = () => 
     }
   }
 
-  // 3. Iron ore if we have stone+ pickaxe and still need iron gear
+  // 2. Cobble BEFORE coal/iron (avoids wooden-pickaxe coal loop trap!)
+  if (hasAnyPick && !hasStonePick && countItems(bot, 'cobblestone') < 16) {
+    const stone = bot.findBlock({
+      matching: b => Boolean(b && (b.name === 'stone' || b.name === 'cobblestone') && isSafeToMine(bot, b)),
+      maxDistance: 28
+    });
+    if (stone) {
+      bot.emit('botLog', `Mining ${stone.name} for stone gear`);
+      return collectSingleBlock(bot, collectBlock, stone);
+    }
+  }
+
+  // 3. Food if requested or low
+  if ((gearGoal === 'food' && countItems(bot, FOOD_REGEX) < 6) || countItems(bot, FOOD_REGEX) < 4) {
+    const hunted = await huntFood(bot, shouldAbort);
+    if (hunted) return true;
+  }
+  if (shouldAbort()) return false;
+
+  // 4. Opportunistic diamonds if bot already has iron+ pickaxe
+  if (hasIronPick) {
+    const diamond = bot.findBlock({
+      matching: b => Boolean(b && (b.name === 'diamond_ore' || b.name === 'deepslate_diamond_ore') && isSafeToMine(bot, b)),
+      maxDistance: 24
+    });
+    if (diamond) {
+      bot.emit('botLog', 'Mining diamond ore!');
+      return collectSingleBlock(bot, collectBlock, diamond);
+    }
+  }
+
+  // 5. Iron ore (prefer closer/exposed ores within 32 blocks)
   if (hasStonePick && needsIronGear && countItems(bot, 'raw_iron') + countItems(bot, 'iron_ingot') < 28) {
     const iron = bot.findBlock({
-      matching: b => (b.name === 'iron_ore' || b.name === 'deepslate_iron_ore') && isSafeToMine(bot, b),
-      maxDistance: 36
+      matching: b => Boolean(b && (b.name === 'iron_ore' || b.name === 'deepslate_iron_ore') && isSafeToMine(bot, b)),
+      maxDistance: 32
     });
     if (iron) {
       bot.emit('botLog', 'Mining iron ore');
@@ -217,11 +255,11 @@ export async function mineNextResource(bot, { collectBlock, shouldAbort = () => 
     }
   }
 
-  // 4. Coal ore if we have raw iron or raw meat and low coal
-  if (hasAnyPick && countItems(bot, 'coal') < 4) {
+  // 6. Coal ore (only after stone pickaxe)
+  if (hasStonePick && countItems(bot, 'coal') < 4) {
     const coal = bot.findBlock({
-      matching: b => (b.name === 'coal_ore' || b.name === 'deepslate_coal_ore') && isSafeToMine(bot, b),
-      maxDistance: 32
+      matching: b => Boolean(b && (b.name === 'coal_ore' || b.name === 'deepslate_coal_ore') && isSafeToMine(bot, b)),
+      maxDistance: 28
     });
     if (coal) {
       bot.emit('botLog', 'Mining coal ore');
@@ -229,11 +267,11 @@ export async function mineNextResource(bot, { collectBlock, shouldAbort = () => 
     }
   }
 
-  // 5. Stone / cobblestone if we have a pickaxe and need stone tools, furnace, or building blocks
-  if (hasAnyPick && (!hasStonePick || countItems(bot, 'cobblestone') < 20 || countScaffoldBlocks(bot) < 24)) {
+  // 7. Extra cobble/scaffold blocks
+  if (hasAnyPick && (countItems(bot, 'cobblestone') < 20 || countScaffoldBlocks(bot) < 24)) {
     const stone = bot.findBlock({
-      matching: b => (b.name === 'stone' || b.name === 'cobblestone' || b.name === 'deepslate' || b.name === 'cobbled_deepslate') && isSafeToMine(bot, b),
-      maxDistance: 32
+      matching: b => Boolean(b && (b.name === 'stone' || b.name === 'cobblestone' || b.name === 'deepslate' || b.name === 'cobbled_deepslate') && isSafeToMine(bot, b)),
+      maxDistance: 28
     });
     if (stone) {
       bot.emit('botLog', `Mining ${stone.name}`);
@@ -241,10 +279,9 @@ export async function mineNextResource(bot, { collectBlock, shouldAbort = () => 
     }
   }
 
-  // 6. Dirt/blocks fallback if we have very few scaffold blocks
   if (gearGoal === 'blocks' || countScaffoldBlocks(bot) < 16) {
     const dirt = bot.findBlock({
-      matching: b => b.name === 'dirt' && isSafeToMine(bot, b),
+      matching: b => Boolean(b && b.name === 'dirt' && isSafeToMine(bot, b)),
       maxDistance: 20
     });
     if (dirt) {
