@@ -1,335 +1,375 @@
 import pathfinderApi from 'mineflayer-pathfinder';
-import { bestItem, findItems, safeClearControl, sleep } from './utils.js';
+import { Vec3 } from 'vec3';
+import { bestItem, countItems, hasFood, itemScore, safeClearControl, sleep } from './utils.js';
 
-const { GoalFollow, GoalXZ } = pathfinderApi.goals;
+const { GoalFollow, GoalNear } = pathfinderApi.goals;
 
-export function isTargetBlocking(target) {
-  if (!target) return false;
-  const mainHand = target.equipment?.[0]?.name || '';
-  const offHand = target.equipment?.[1]?.name || '';
-  const holdsShield = mainHand === 'shield' || offHand === 'shield';
-  if (!holdsShield) return false;
+const WEAPON_COOLDOWN_MS = {
+  sword: 625,
+  axe: 1000,
+  trident: 910,
+  other: 500
+};
 
-  // Java Edition LivingEntity metadata index 8 bit 0x01 = using item (blocking)
-  const handFlags = target.metadata?.[8];
-  if (typeof handFlags === 'number') {
-    return (handFlags & 1) === 1;
-  }
-  return true;
+function getWeaponCooldownMs(itemName = '') {
+  if (/_sword$/.test(itemName)) return WEAPON_COOLDOWN_MS.sword;
+  if (/_axe$/.test(itemName)) return WEAPON_COOLDOWN_MS.axe;
+  if (itemName === 'trident') return WEAPON_COOLDOWN_MS.trident;
+  return WEAPON_COOLDOWN_MS.other;
 }
 
-export function computeBallisticAim(shooterPos, target) {
-  const d = shooterPos.distanceTo(target.position);
-  const flightTime = Math.min(1.5, d / 38);
-  const vx = target.velocity?.x || 0;
-  const vy = target.velocity?.y || 0;
-  const vz = target.velocity?.z || 0;
-  // Compensate for target movement and arrow gravity drop
-  const gravityDrop = 0.006 * d * d + 0.05 * d;
-  const targetCenterY = (target.height || 1.8) * 0.65;
-  return target.position.offset(
-    vx * flightTime * 10,
-    targetCenterY + vy * flightTime * 4 + gravityDrop,
-    vz * flightTime * 10
-  );
+function isEntityBlockingWithShield(entity) {
+  if (!entity) return false;
+  const handFlags = entity.metadata?.[8];
+  const isUsingItem = typeof handFlags === 'number' && (handFlags & 0x01) !== 0;
+  if (!isUsingItem) return false;
+  const eq = entity.equipment || [];
+  return eq.some(e => e && e.name === 'shield');
 }
 
-/**
- * Picks the best combat target among multiple visible runners, respecting
- * LLM strategic focus while avoiding awkward ping-pong switching.
- */
-export function selectBestTarget(bot, visibleRunners, { preferredName = null, currentTargetId = null } = {}) {
-  if (!bot?.entity || !visibleRunners || visibleRunners.length === 0) return null;
-
-  if (preferredName) {
-    const pref = visibleRunners.find(
-      r => r.username && r.username.toLowerCase() === preferredName.toLowerCase()
-    );
-    if (pref) {
-      const prefDist = bot.entity.position.distanceTo(pref.position);
-      const nearest = [...visibleRunners].sort(
-        (a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position)
-      )[0];
-      const nearestDist = bot.entity.position.distanceTo(nearest.position);
-      // Only override LLM focus if the other runner is right in our face while preferred is far
-      if (prefDist <= nearestDist + 14 || nearestDist > 6) {
-        return pref;
-      }
-    }
-  }
-
-  let best = null;
-  let bestScore = Infinity;
-  for (const runner of visibleRunners) {
-    let score = bot.entity.position.distanceTo(runner.position);
-    // Stickiness bonus so we finish a runner instead of ping-ponging between 2 friends
-    if (currentTargetId && runner.id === currentTargetId) score -= 3.5;
-    // Slight preference for unshielded target when distances are close
-    if (isTargetBlocking(runner)) score += 2.0;
-    if (score < bestScore) {
-      bestScore = score;
-      best = runner;
-    }
-  }
-  return best;
-}
-
-
-const HOSTILE_MOBS = /^(zombie|husk|drowned|skeleton|stray|creeper|spider|cave_spider|pillager|vindicator|witch|enderman|blaze|wither_skeleton|piglin_brute|phantom)$/;
-
-/**
- * Quick self-defense against nearby hostile mobs (backs off from creepers, swats others).
- * Returns true if the bot took defensive action this tick.
- */
-export async function defendNearbyHostile(bot, { combat } = {}) {
-  if (!bot?.entity) return false;
-  const threats = Object.values(bot.entities || {}).filter(
-    e => e && e.isValid && e.position && HOSTILE_MOBS.test(e.name || '') &&
-      bot.entity.position.distanceTo(e.position) <= 4.5
-  );
-  if (threats.length === 0) return false;
-  threats.sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position));
-  const mob = threats[0];
-  if (mob.name === 'creeper') {
-    combat?.retreatFrom?.(mob);
-    return true;
-  }
-  const weapon = bestItem(bot, /_(sword|axe)$/) || bestItem(bot, /_pickaxe$/);
-  if (weapon && bot.heldItem?.type !== weapon.type) {
-    await bot.equip(weapon, 'hand').catch(() => {});
-  }
-  await bot.lookAt(mob.position.offset(0, (mob.height || 1.6) * 0.7, 0), true).catch(() => {});
-  try { bot.attack(mob); } catch {}
-  return true;
-}
-
-export function installCombat(bot, { chase = null } = {}) {
-  let current = null;
-  let lastFollowTargetId = null;
+export function createCombatController(bot, config, { onStatus = () => {} } = {}) {
+  let movementOwner = 'NONE'; // 'NONE' | 'PATHFINDER' | 'MANUAL_PVP' | 'KITE'
   let lastAttackAt = 0;
-  let shieldDisabledUntil = 0;
-  let rangedBusy = false;
-  let blockingShield = false;
-  let strafeDir = 'left';
-  let lastStrafeFlip = 0;
+  let lastEquipAt = 0;
+  let strafeDir = 1;
+  let lastStrafeFlipAt = 0;
+  let wTapUntil = 0;
+  let shieldRaiseUntil = 0;
+  let bowChargeUntil = 0;
 
-  function weaponCooldownMs(name = '') {
-    if (/_axe$/.test(name)) return 1000;
-    if (/_sword$/.test(name)) return 625;
-    if (/_pickaxe$|_shovel$/.test(name)) return 850;
-    return 500;
-  }
+  // Entity shield-disable timestamps (entityId -> disabledUntilMs) from entity_status === 30
+  const shieldDisabledUntil = new Map();
 
-  function releaseShield() {
-    if (!blockingShield) return;
-    blockingShield = false;
-    try { bot.deactivateItem(); } catch {}
-  }
-
-  async function equipOffhandShield() {
-    const offhand = bot.inventory?.slots?.[45];
-    if (offhand?.name === 'shield') return true;
-    const shield = findItems(bot, 'shield')[0];
-    if (shield) {
-      await bot.equip(shield, 'off-hand').catch(() => {});
-      return true;
-    }
-    return false;
-  }
-
-  async function equipBest(target) {
-    await equipOffhandShield();
-    const d = bot.entity.position.distanceTo(target.position);
-    const elevated = target.position.y > bot.entity.position.y + 2.5;
-
-    // Switch to bow/crossbow when target is far or pillaring up
-    if (d >= 7 || elevated) {
-      const ranged = findItems(bot, i => i.name === 'bow' || i.name === 'crossbow')[0];
-      const hasArrows = findItems(bot, i => /arrow$/.test(i.name)).length > 0;
-      if (ranged && hasArrows) {
-        if (bot.heldItem?.type !== ranged.type) {
-          await bot.equip(ranged, 'hand').catch(() => {});
-        }
-        return 'ranged';
-      }
-    }
-
-    // Shield-break combo: use axe when runner is blocking, otherwise sword for DPS
-    const needAxeBreak = isTargetBlocking(target) && Date.now() > shieldDisabledUntil;
-    const preferred = needAxeBreak ? /_axe$/ : /_sword$/;
-    const weapon =
-      bestItem(bot, preferred) ||
-      bestItem(bot, /_(sword|axe)$/) ||
-      bestItem(bot, /_pickaxe$/);
-
-    if (weapon && bot.heldItem?.type !== weapon.type) {
-      await bot.equip(weapon, 'hand').catch(() => {});
-    }
-    return needAxeBreak ? 'axe_break' : 'melee';
-  }
-
-  async function shootRanged(target) {
-    if (rangedBusy) return true;
-    rangedBusy = true;
-    releaseShield();
-    chase?.setClosingIn?.(false);
-    lastFollowTargetId = null;
+  bot._client?.on?.('entity_status', (pkt) => {
     try {
-      bot.pvp?.stop?.();
+      if (!pkt || pkt.entityStatus !== 30) return;
+      // Status 30 = shield broken by axe (5.0 second disable in Java Edition)
+      shieldDisabledUntil.set(pkt.entityId, Date.now() + 5000);
+      if (bot.entity && pkt.entityId === bot.entity.id) {
+        shieldRaiseUntil = 0;
+        try { bot.deactivateItem(); } catch {}
+      }
+    } catch {}
+  });
+
+  function isShieldDisabled(entityId) {
+    const exp = shieldDisabledUntil.get(entityId);
+    return Boolean(exp && Date.now() < exp);
+  }
+
+  function hasOffhandShield() {
+    return bot.inventory?.slots?.[45]?.name === 'shield';
+  }
+
+  function switchOwner(nextOwner) {
+    if (movementOwner === nextOwner) return;
+    // Hard handoff: release pathfinder & manual controls cleanly ONCE on transition
+    if (movementOwner === 'PATHFINDER') {
       bot.pathfinder?.setGoal(null);
+      bot.pathfinder?.stop?.();
+    }
+    if (movementOwner === 'MANUAL_PVP' || movementOwner === 'KITE') {
+      safeClearControl(bot, 'forward');
+      safeClearControl(bot, 'back');
+      safeClearControl(bot, 'left');
+      safeClearControl(bot, 'right');
       safeClearControl(bot, 'sprint');
       safeClearControl(bot, 'jump');
-
-      const d = bot.entity.position.distanceTo(target.position);
-      const held = bot.heldItem?.name || '';
-      const aimPoint = computeBallisticAim(bot.entity.position, target);
-      await bot.lookAt(aimPoint, true);
-
-      bot.activateItem();
-      const chargeMs = held === 'bow' ? Math.min(1050, Math.max(350, 280 + d * 28)) : 500;
-      const steps = Math.max(1, Math.floor(chargeMs / 100));
-      for (let i = 0; i < steps; i++) {
-        await sleep(100);
-        if (!target.isValid || !bot.entity) break;
-        const updatedAim = computeBallisticAim(bot.entity.position, target);
-        await bot.lookAt(updatedAim, true).catch(() => {});
-      }
-      bot.deactivateItem();
-      return true;
-    } catch {
-      try { bot.deactivateItem(); } catch {}
-      return false;
-    } finally {
-      rangedBusy = false;
     }
+    movementOwner = nextOwner;
+  }
+
+  async function equipWeapon(preferAxe = false) {
+    const now = Date.now();
+    if (now - lastEquipAt < 250) return;
+    const sword = bestItem(bot, /_sword$/);
+    const axe = bestItem(bot, /_axe$/);
+    let chosen = null;
+    if (preferAxe && axe) {
+      chosen = axe;
+    } else if (sword && axe) {
+      chosen = itemScore(axe.name) > itemScore(sword.name) + 1 ? axe : sword;
+    } else {
+      chosen = sword || axe;
+    }
+    if (chosen && bot.heldItem?.type !== chosen.type) {
+      lastEquipAt = now;
+      await bot.equip(chosen, 'hand').catch(() => {});
+    }
+  }
+
+  function hasClearLineOfSight(targetEntity) {
+    if (!bot.entity || !targetEntity?.position) return false;
+    const dy = Math.abs(targetEntity.position.y - bot.entity.position.y);
+    if (dy > 1.75) return false;
+    if (typeof bot.canSeeBlock !== 'function') return true;
+    const block = bot.blockAt(targetEntity.position.floored());
+    return block ? bot.canSeeBlock(block) : true;
   }
 
   /**
-   * Actively kites away from threats when retreating to eat.
+   * Checks if 2 runners are flanking the bot from opposite sides (1v2 sandwich).
+   * Returns a normalized escape vector away from the pincer, or null if safe.
    */
-  function retreatFrom(threat) {
-    if (!bot.entity || !threat?.position) return;
-    releaseShield();
-    lastFollowTargetId = null;
-    chase?.setClosingIn?.(true);
+  function getAntiSandwichEscape(visibleRunners) {
+    if (!bot.entity || visibleRunners.length < 2) return null;
+    const close = visibleRunners.filter(r => r.distance <= 5.5);
+    if (close.length < 2) return null;
 
-    const dx = bot.entity.position.x - threat.position.x;
-    const dz = bot.entity.position.z - threat.position.z;
-    const len = Math.hypot(dx, dz) || 1;
-    const awayX = bot.entity.position.x + (dx / len) * 20;
-    const awayZ = bot.entity.position.z + (dz / len) * 20;
-    bot.pathfinder?.setGoal(new GoalXZ(awayX, awayZ), true);
+    const myPos = bot.entity.position;
+    const vA = close[0].pos.minus(myPos);
+    const vB = close[1].pos.minus(myPos);
+    const lenA = Math.hypot(vA.x, vA.z) || 1;
+    const lenB = Math.hypot(vB.x, vB.z) || 1;
+    const uAx = vA.x / lenA;
+    const uAz = vA.z / lenA;
+    const uBx = vB.x / lenB;
+    const uBz = vB.z / lenB;
+
+    const dot = uAx * uBx + uAz * uBz;
+    if (dot >= -0.35) return null; // Not sandwiched
+
+    // Escape opposite their sum (or perpendicular if nearly 180 deg opposite)
+    let ex = -(uAx + uBx);
+    let ez = -(uAz + uBz);
+    const eLen = Math.hypot(ex, ez);
+    if (eLen < 0.2) {
+      ex = -uAz;
+      ez = uAx;
+    } else {
+      ex /= eLen;
+      ez /= eLen;
+    }
+    return new Vec3(ex, 0, ez);
   }
 
-  async function attack(target) {
-    if (!target?.isValid || !bot.entity) {
+  /**
+   * Emergency creeper guard: backs away and raises shield if a creeper is within 4.5m.
+   */
+  function handleNearbyCreeper() {
+    if (!bot.entity) return false;
+    const creeper = bot.nearestEntity(e =>
+      e && e.name === 'creeper' && e.position && bot.entity.position.distanceTo(e.position) <= 4.5
+    );
+    if (!creeper) return false;
+
+    switchOwner('KITE');
+    const away = bot.entity.position.minus(creeper.position);
+    const yaw = Math.atan2(-away.x, -away.z);
+    bot.look(yaw, 0, true).catch(() => {});
+    bot.setControlState('forward', true);
+    bot.setControlState('sprint', true);
+    if (hasOffhandShield() && !isShieldDisabled(bot.entity.id)) {
+      try { bot.activateItem(true); } catch {}
+      shieldRaiseUntil = Date.now() + 900;
+    }
+    return true;
+  }
+
+  /**
+   * Kites away from close runners to safely eat & regenerate HP.
+   */
+  function tickRetreatAndKite(visibleRunners) {
+    if (!bot.entity || visibleRunners.length === 0) return false;
+    const nearest = visibleRunners[0];
+    if (nearest.distance > 11) {
+      switchOwner('NONE');
+      return false;
+    }
+
+    switchOwner('KITE');
+    const away = bot.entity.position.minus(nearest.pos);
+    const yaw = Math.atan2(-away.x, -away.z);
+    bot.look(yaw, 0, true).catch(() => {});
+    bot.setControlState('forward', true);
+    bot.setControlState('sprint', true);
+    if (bot.entity.onGround && nearest.distance < 7) {
+      bot.setControlState('jump', true);
+      setTimeout(() => safeClearControl(bot, 'jump'), 100);
+    }
+
+    // Only eat once we have > 6m breathing room so hits don't interrupt eating
+    if (nearest.distance >= 6.0 && hasFood(bot) && bot.autoEat?.eat) {
+      bot.autoEat.eat().catch(() => {});
+    }
+    return true;
+  }
+
+  /**
+   * Main 1v2 PvP combat tick with strict single-owner FSM, falling crits, W-tap,
+   * axe shield-break, 1v2 anti-sandwich escape, and bow pressure.
+   */
+  async function engage(targetRunner, visibleRunners = [], { aggression = 'balanced' } = {}) {
+    if (!bot.entity || !targetRunner?.entity || !targetRunner.entity.isValid) {
       stop();
       return false;
     }
 
-    current = target;
-    const style = await equipBest(target);
-    const d = bot.entity.position.distanceTo(target.position);
+    const now = Date.now();
 
-    if (style === 'ranged') {
-      return shootRanged(target);
+    // Release shield if timer expired
+    if (shieldRaiseUntil > 0 && now >= shieldRaiseUntil) {
+      shieldRaiseUntil = 0;
+      try { bot.deactivateItem(); } catch {}
     }
 
-    // Combat owns pathfinder movement during melee without resetting GoalFollow every tick
-    if (lastFollowTargetId !== target.id) {
-      lastFollowTargetId = target.id;
-      bot.pathfinder?.setGoal(new GoalFollow(target, 1.5), true);
+    // 1. Creeper safety check first
+    if (handleNearbyCreeper()) return true;
+
+    // 2. Low-HP kite-eat check
+    const retreatHp = aggression === 'aggressive' ? Math.max(5, (config.retreatHealth || 7) - 2) : (config.retreatHealth || 7);
+    if (bot.health <= retreatHp && hasFood(bot)) {
+      return tickRetreatAndKite(visibleRunners);
     }
 
-    // Use sprint-jumping when closing distance (> 3.8m) so runners can't outrun us!
-    chase?.setClosingIn?.(d > 3.8);
-    if ((bot.food ?? 20) > 6) {
-      try { bot.setControlState('sprint', d > 2.2); } catch {}
-    }
-
-    const aimPos = target.position.offset(0, (target.height || 1.8) * 0.75, 0);
-    await bot.lookAt(aimPos, true).catch(() => {});
-
-    // Light strafing in close melee to dodge counter-hits
-    if (d <= 4.0) {
-      if (Date.now() - lastStrafeFlip > 1100) {
-        safeClearControl(bot, strafeDir);
-        strafeDir = strafeDir === 'left' ? 'right' : 'left';
-        lastStrafeFlip = Date.now();
+    // 3. 1v2 Anti-Sandwich escape vector
+    const escapeVec = getAntiSandwichEscape(visibleRunners);
+    if (escapeVec) {
+      switchOwner('KITE');
+      const yaw = Math.atan2(-escapeVec.x, -escapeVec.z);
+      bot.look(yaw, 0, true).catch(() => {});
+      bot.setControlState('forward', true);
+      bot.setControlState('sprint', true);
+      if (bot.entity.onGround) {
+        bot.setControlState('jump', true);
+        setTimeout(() => safeClearControl(bot, 'jump'), 100);
       }
-      try { bot.setControlState(strafeDir, true); } catch {}
+      onStatus('Breaking out of 1v2 sandwich!');
+      return true;
+    }
+
+    const targetEnt = targetRunner.entity;
+    const dist = bot.entity.position.distanceTo(targetEnt.position);
+
+    // 4. Ranged bow pressure when runner is 14-32m away and we have arrows
+    const bow = bestItem(bot, /^bow$/);
+    const arrows = countItems(bot, i => /arrow$/.test(i.name));
+    if (bow && arrows > 0 && dist >= 14 && dist <= 32 && hasClearLineOfSight(targetEnt)) {
+      switchOwner('MANUAL_PVP');
+      if (bot.heldItem?.type !== bow.type) {
+        await bot.equip(bow, 'hand').catch(() => {});
+      }
+      const aimPos = targetEnt.position.offset(0, 1.3 + dist * 0.035, 0);
+      await bot.lookAt(aimPos, true).catch(() => {});
+      if (bowChargeUntil === 0) {
+        try { bot.activateItem(); } catch {}
+        bowChargeUntil = now + 950;
+      } else if (now >= bowChargeUntil) {
+        try { bot.deactivateItem(); } catch {}
+        bowChargeUntil = 0;
+      }
+      return true;
+    } else if (bowChargeUntil > 0) {
+      try { bot.deactivateItem(); } catch {}
+      bowChargeUntil = 0;
+    }
+
+    // 5. Choose axe if opponent is actively blocking with a shield (and shield not already disabled)
+    const enemyBlocking = isEntityBlockingWithShield(targetEnt) && !isShieldDisabled(targetEnt.id);
+    await equipWeapon(enemyBlocking);
+
+    // 6. Strict Single-Owner Movement FSM:
+    //    > 5.0m or blocked LoS -> PATHFINDER
+    //    <= 5.0m clear LoS     -> MANUAL_PVP (hard handoff, no pathfinder fighting strafe/crits!)
+    const clearLoS = hasClearLineOfSight(targetEnt);
+    if (dist > 5.0 || !clearLoS) {
+      switchOwner('PATHFINDER');
+      bot.pathfinder.setGoal(new GoalFollow(targetEnt, 2), true);
+      if (bot.entity.onGround && !bot.entity.isInWater && (bot.food ?? 20) > 6) {
+        bot.setControlState('sprint', true);
+      }
+      return true;
+    }
+
+    // --- MANUAL_PVP MODE (<= 5.0m, clear LoS) ---
+    switchOwner('MANUAL_PVP');
+
+    const aimPoint = targetEnt.position.offset(0, 1.35, 0);
+    await bot.lookAt(aimPoint, true).catch(() => {});
+
+    // Periodic strafe direction flip
+    if (now - lastStrafeFlipAt > 1100 + Math.random() * 500) {
+      strafeDir = -strafeDir;
+      lastStrafeFlipAt = now;
+    }
+
+    // Distance spacing + W-tap window
+    const inWTap = now < wTapUntil;
+    if (inWTap) {
+      bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
+    } else if (dist > 2.85) {
+      bot.setControlState('forward', true);
+      bot.setControlState('back', false);
+      bot.setControlState('sprint', true);
+    } else if (dist < 1.85) {
+      bot.setControlState('forward', false);
+      bot.setControlState('back', true);
+      bot.setControlState('sprint', false);
     } else {
-      safeClearControl(bot, 'left');
-      safeClearControl(bot, 'right');
+      bot.setControlState('forward', false);
+      bot.setControlState('back', false);
     }
 
-    const heldName = bot.heldItem?.name || '';
-    const cooldown = weaponCooldownMs(heldName);
-    const elapsed = Date.now() - lastAttackAt;
-    const hasOffhandShield = bot.inventory?.slots?.[45]?.name === 'shield';
+    bot.setControlState('left', strafeDir < 0);
+    bot.setControlState('right', strafeDir > 0);
 
-    // Raise offhand shield briefly between swings when in melee danger
-    if (hasOffhandShield && d <= 4.2 && elapsed > 120 && elapsed < cooldown - 200) {
-      if (!blockingShield) {
-        blockingShield = true;
-        try { bot.activateItem(true); } catch { blockingShield = false; }
+    // Attack cooldown & exact falling-crit logic
+    const cooldownMs = getWeaponCooldownMs(bot.heldItem?.name);
+    const cooldownReady = (now - lastAttackAt) >= cooldownMs * 0.88;
+    const isFalling = !bot.entity.onGround && (bot.entity.velocity?.y ?? 0) < -0.05;
+
+    // Initiate crit-hop when cooldown is nearly ready and we're in melee range
+    if (dist <= 3.3 && bot.entity.onGround && (now - lastAttackAt) >= cooldownMs * 0.55 &&
+        aggression !== 'cautious' && !enemyBlocking) {
+      bot.setControlState('jump', true);
+      setTimeout(() => safeClearControl(bot, 'jump'), 90);
+    }
+
+    if (dist <= 3.15 && cooldownReady) {
+      // Drop shield right before swinging
+      if (shieldRaiseUntil > 0) {
+        shieldRaiseUntil = 0;
+        try { bot.deactivateItem(); } catch {}
       }
-    } else {
-      releaseShield();
-    }
 
-    // Controlled crit-hop & 1.9+ cooldown discipline (water-safe!)
-    if (d <= 3.6 && bot.entity.onGround && !bot.entity.isInWater && elapsed >= cooldown - 220) {
-      try { bot.setControlState('jump', true); } catch {}
-      setTimeout(() => {
-        safeClearControl(bot, 'jump');
-      }, 140);
-    }
-
-    if (d <= 3.5 && elapsed >= cooldown) {
-      const fallingCrit = !bot.entity.onGround && (bot.entity.velocity?.y ?? 0) < -0.05;
-      if (fallingCrit || bot.entity.onGround || bot.entity.isInWater || elapsed >= cooldown + 200) {
-        releaseShield();
-        try {
-          bot.attack(target);
-          lastAttackAt = Date.now();
-          // Brief W-tap sprint reset for stronger PvP knockback
-          if (d <= 3.2 && !bot.entity.isInWater) {
-            safeClearControl(bot, 'sprint');
-            setTimeout(() => {
-              if (current && (bot.food ?? 20) > 6) {
-                try { bot.setControlState('sprint', true); } catch {}
-              }
-            }, 70);
-          }
-          if (style === 'axe_break' && /_axe$/.test(heldName)) {
-            // Axe hit disables a blocking shield for 5s in Java Edition
-            shieldDisabledUntil = Date.now() + 4500;
-          }
-        } catch {}
+      if (isFalling) {
+        // CRITICAL: Java Edition cancels falling 1.5x crits if sprint is true on the hit tick!
+        bot.setControlState('sprint', false);
+        bot.attack(targetEnt);
+        lastAttackAt = now;
+      } else {
+        // Ground/non-crit hit: swing then W-tap to reset sprint knockback
+        bot.attack(targetEnt);
+        lastAttackAt = now;
+        wTapUntil = now + 115;
       }
+    } else if (dist <= 3.8 && !cooldownReady && hasOffhandShield() &&
+               !isShieldDisabled(bot.entity.id) && shieldRaiseUntil === 0 &&
+               (now - lastAttackAt) > 180) {
+      // Brief offhand shield raise during our attack cooldown against counter-swings
+      try {
+        bot.activateItem(true);
+        shieldRaiseUntil = now + 260;
+      } catch {}
     }
 
     return true;
   }
 
   function stop() {
-    current = null;
-    lastFollowTargetId = null;
-    rangedBusy = false;
-    releaseShield();
-    chase?.setClosingIn?.(false);
-    try { bot.pvp?.stop?.(); } catch {}
-    for (const ctrl of ['jump', 'sprint', 'left', 'right']) {
-      safeClearControl(bot, ctrl);
+    switchOwner('NONE');
+    if (shieldRaiseUntil > 0 || bowChargeUntil > 0) {
+      shieldRaiseUntil = 0;
+      bowChargeUntil = 0;
+      try { bot.deactivateItem(); } catch {}
     }
   }
 
   return {
-    attack,
-    retreatFrom,
+    engage,
+    tickRetreatAndKite,
     stop,
-    equipBest,
-    get target() { return current; }
+    get owner() { return movementOwner; }
   };
 }
