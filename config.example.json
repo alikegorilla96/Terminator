@@ -8,7 +8,20 @@
   "headStartSeconds": 30,
   "owner": "Runner1",
   "gatherDuringHeadStart": true,
-  "combatRange": 20,
+  "combatRange": 16,
   "retreatHealth": 6,
-  "chatAnnouncements": true
+  "chatAnnouncements": true,
+  "sprintJump": true,
+  "trackTimeoutMs": 60000,
+  "searchRadius": 120,
+  "llm": {
+    "enabled": false,
+    "provider": "groq",
+    "model": "llama-3.1-8b-instant",
+    "apiKey": "",
+    "baseUrl": "",
+    "decisionIntervalMs": 10000,
+    "timeoutMs": 3500,
+    "enableTaunts": true
+  }
 }
