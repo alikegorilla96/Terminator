@@ -1,4 +1,6 @@
 import { createBot } from 'mineflayer';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pathfinderApi from 'mineflayer-pathfinder';
 import pvp from 'mineflayer-pvp';
 import collectBlockPlugin from 'mineflayer-collectblock';
@@ -17,6 +19,11 @@ const botOptions = {
   auth: config.auth || 'offline',
   autoRespawn: true
 };
+
+// Keep the bot's Microsoft tokens separate from the Minecraft Launcher account cache.
+if (botOptions.auth === 'microsoft') {
+  botOptions.profilesFolder = path.join(fileURLToPath(new URL('.', import.meta.url)), '.auth-cache');
+}
 
 // Only pass port when explicitly set; omitting port lets Mineflayer resolve Aternos DNS SRV records
 if (config.port) {
@@ -244,3 +251,4 @@ bot.on('end', reason => {
   chase?.destroy?.();
   console.error('Disconnected:', reason);
 });
+
