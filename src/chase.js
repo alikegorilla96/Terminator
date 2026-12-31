@@ -1,8 +1,8 @@
 import pathfinderApi from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
-import { UP, findBoatItem, hasBoat, isHazardBlock, isRecentBotEdit, safeClearControl, sleep } from './utils.js';
+import { UP, findBoatItem, findOnlinePlayer, hasBoat, isHazardBlock, isRecentBotEdit, safeClearControl, sleep, stopPathfinder } from './utils.js';
 
-const { GoalNear, GoalFollow, GoalXZ } = pathfinderApi.goals;
+const { GoalNear, GoalXZ } = pathfinderApi.goals;
 
 const CLUE_BLOCKS = new Set([
   'crafting_table', 'furnace', 'lit_furnace', 'torch', 'wall_torch', 'cobblestone',
@@ -19,11 +19,13 @@ const isBoatEnt = (e) => /boat|raft/i.test(e?.name || e?.displayName || '');
 const compass = (dx, dz) => Math.hypot(dx, dz) < 0.05 ? null : ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'][Math.round(((Math.atan2(dz, dx) * 180 / Math.PI) + 360) % 360 / 45) % 8];
 
 export function createChaseController(bot, config, { onStatus = () => {} } = {}) {
-  const runnerNames = new Set(config.runners || []);
+  const runnerNames = [...new Set(config.runners || [])];
   const mem = new Map();
   let alive = true, currentMode = 'IDLE', lastClue = null, lastClueScanAt = 0;
 
   let lastSamplePos = null, lastSampleAt = 0, rubberbandUntil = 0, lastJumpAt = 0;
+  let lastGoalPos = null, lastGoalKey = '', lastGoalSetAt = 0;
+  let stuckPos = null, stuckSince = 0, recoverUntil = 0, stuckCount = 0;
   let inSwim = false, submergedAt = 0, surfaceUntil = 0, waterStuckAt = 0, waterProgPos = null;
   let boatTimer = null, boatMountedAt = 0, boatTarget = null, boatVel = new Vec3(0, 0, 0), lastBoatTryAt = 0, boatActive = false;
   let portalUntil = 0, portalDimBefore = null;
@@ -61,10 +63,18 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     }
   });
 
+  bot.on?.('path_update', (r) => {
+    if (!alive || currentMode === 'IDLE' || boatActive || inSwim) return;
+    if (r.status === 'noPath' || r.status === 'timeout' || (r.status === 'partial' && (!r.path || r.path.length === 0))) {
+      triggerUnstick();
+    }
+  });
+
   bot.on?.('spawn', () => {
     stopBoatLoop();
     inSwim = false;
     submergedAt = 0;
+    lastGoalPos = null; lastGoalKey = '';
     if (portalUntil > 0 && portalDimBefore && bot.game?.dimension !== portalDimBefore) {
       portalUntil = 0;
       portalDimBefore = null;
@@ -80,9 +90,13 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
 
   function updateRunnerObservations() {
     const now = Date.now(), visible = [];
-    for (const name of runnerNames) {
-      const ent = bot.players?.[name]?.entity;
-      const m = mem.get(name) || { username: name, lastPos: null, lastSeenAt: 0, vel: new Vec3(0, 0, 0), heading: null, lastPortalPos: null, hasShield: false };
+    for (const cfgName of runnerNames) {
+      const playerObj = findOnlinePlayer(bot, cfgName);
+      const actualName = playerObj?.username || cfgName;
+      const ent = playerObj?.entity;
+      const m = mem.get(cfgName) || { username: actualName, configName: cfgName, lastPos: null, lastSeenAt: 0, vel: new Vec3(0, 0, 0), heading: null, lastPortalPos: null, hasShield: false };
+      m.username = actualName;
+
       if (ent?.position && bot.entity) {
         const pos = ent.position.clone();
         const dt = (now - m.lastSeenAt) / 1000;
@@ -95,22 +109,24 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
         m.hasShield = (ent.equipment || []).some(e => e?.name === 'shield');
         const portal = bot.findBlock({ point: pos, matching: b => b?.name === 'nether_portal' || b?.name === 'end_portal', maxDistance: 5 });
         if (portal) m.lastPortalPos = portal.position.clone();
-        visible.push({ username: name, entity: ent, pos, distance: bot.entity.position.distanceTo(pos), velocity: m.vel.clone(), heading: m.heading, hasShield: m.hasShield });
+        visible.push({ username: actualName, configName: cfgName, entity: ent, pos, distance: bot.entity.position.distanceTo(pos), velocity: m.vel.clone(), heading: m.heading, hasShield: m.hasShield });
       }
-      mem.set(name, m);
+      mem.set(cfgName, m);
     }
     return visible.sort((a, b) => a.distance - b.distance);
   }
 
   function getRunnerSnapshots() {
     const now = Date.now();
-    return [...runnerNames].map(name => {
-      const ent = bot.players?.[name]?.entity;
-      const m = mem.get(name);
+    return runnerNames.map(cfgName => {
+      const playerObj = findOnlinePlayer(bot, cfgName);
+      const actualName = playerObj?.username || cfgName;
+      const ent = playerObj?.entity;
+      const m = mem.get(cfgName);
       if (ent?.position && bot.entity) {
-        return { username: name, visible: true, distance: Math.round(bot.entity.position.distanceTo(ent.position)), heading: m?.heading || null, hasShield: Boolean(m?.hasShield), lastPortal: Boolean(m?.lastPortalPos), lastKnownSecAgo: 0 };
+        return { username: actualName, visible: true, distance: Math.round(bot.entity.position.distanceTo(ent.position)), heading: m?.heading || null, hasShield: Boolean(m?.hasShield), lastPortal: Boolean(m?.lastPortalPos), lastKnownSecAgo: 0 };
       }
-      return { username: name, visible: false, distance: m?.lastPos && bot.entity ? Math.round(bot.entity.position.distanceTo(m.lastPos)) : null, heading: m?.heading || null, hasShield: Boolean(m?.hasShield), lastPortal: Boolean(m?.lastPortalPos), lastKnownSecAgo: m?.lastSeenAt ? Math.round((now - m.lastSeenAt) / 1000) : null };
+      return { username: actualName, visible: false, distance: m?.lastPos && bot.entity ? Math.round(bot.entity.position.distanceTo(m.lastPos)) : null, heading: m?.heading || null, hasShield: Boolean(m?.hasShield), lastPortal: Boolean(m?.lastPortalPos), lastKnownSecAgo: m?.lastSeenAt ? Math.round((now - m.lastSeenAt) / 1000) : null };
     });
   }
 
@@ -144,33 +160,30 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     const aheadFoot = bot.blockAt(new Vec3(Math.floor(pos.x + ux * 1.1), Math.floor(pos.y), Math.floor(pos.z + uz * 1.1)));
     const aheadHead = bot.blockAt(new Vec3(Math.floor(pos.x + ux * 1.1), Math.floor(pos.y + 1), Math.floor(pos.z + uz * 1.1)));
 
-    // Climbing onto shore
     if (isSolid(aheadFoot) && !isSolid(aheadHead)) {
-      if (!inSwim) { bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.(); inSwim = true; }
-      bot.look(Math.atan2(-dx, -dz), 0.05, false).catch(() => {});
-      bot.setControlState('forward', true);
-      bot.setControlState('sprint', true);
-      bot.setControlState('jump', true);
+      if (!inSwim) { stopPathfinder(bot); lastGoalPos = null; inSwim = true; }
+      bot.look(Math.atan2(-dx, -dz), 0.05, true).catch(() => {});
+      bot.setControlState('forward', true); bot.setControlState('sprint', true); bot.setControlState('jump', true);
       return true;
     }
     if (waterAhead(targetPos, 14) < 4 && hDist < 6) { stopSwim(); return false; }
     if (!waterProgPos || pos.distanceTo(waterProgPos) > 1.8) { waterProgPos = pos.clone(); waterStuckAt = now; }
     else if (now - waterStuckAt > 4500) { stopSwim(); return false; }
 
-    if (!inSwim) { bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.(); inSwim = true; currentMode = 'SPRINT_SWIM'; }
+    if (!inSwim) { stopPathfinder(bot); lastGoalPos = null; inSwim = true; currentMode = 'SPRINT_SWIM'; }
     const headUnder = isWater(bot.blockAt(pos.offset(0, 1.2, 0)));
     submergedAt = headUnder ? (submergedAt || now) : 0;
     if (((bot.oxygenLevel ?? 20) <= 8 || (submergedAt && now - submergedAt > 8000)) && now >= surfaceUntil) surfaceUntil = now + 1800;
 
     const yaw = Math.atan2(-dx, -dz);
     if (now < surfaceUntil) {
-      bot.look(yaw, 0.45, false).catch(() => {});
+      bot.look(yaw, 0.45, true).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', false); bot.setControlState('jump', true);
     } else if (!headUnder && isWater(bot.blockAt(pos.offset(0, -0.5, 0)))) {
-      bot.look(yaw, -0.28, false).catch(() => {});
+      bot.look(yaw, -0.28, true).catch(() => {});
       bot.setControlState('jump', false); bot.setControlState('forward', true); bot.setControlState('sprint', true);
     } else {
-      bot.look(yaw, isSolid(bot.blockAt(pos.offset(0, 1.5, 0))) ? -0.1 : 0, false).catch(() => {});
+      bot.look(yaw, isSolid(bot.blockAt(pos.offset(0, 1.5, 0))) ? -0.1 : 0, true).catch(() => {});
       bot.setControlState('jump', false); bot.setControlState('forward', true); bot.setControlState('sprint', true);
     }
     return true;
@@ -194,7 +207,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
   function startBoatLoop() {
     stopBoatLoop();
     boatActive = true; boatMountedAt = Date.now(); currentMode = 'BOAT_CHASE';
-    bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.();
+    stopPathfinder(bot); lastGoalPos = null;
 
     boatTimer = setInterval(() => {
       if (!alive || !boatActive || !bot.entity || !bot.vehicle || !boatTarget) { stopBoatLoop(); return; }
@@ -217,7 +230,6 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
 
       const yawDeg = (-Math.atan2(dx, dz) * 180) / Math.PI;
       try {
-        // Send ONLY steer_boat + vehicle_move (avoid raw 'look' packet which changed schema in 1.21.2+)
         bot._client.write('steer_boat', { leftPaddle: true, rightPaddle: true });
         bot._client.write('vehicle_move', { x: v.x, y: v.y, z: v.z, yaw: yawDeg, pitch: 0 });
       } catch { stopBoatLoop(); }
@@ -237,10 +249,10 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
 
     lastBoatTryAt = now;
     stopSwim();
-    bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.();
+    stopPathfinder(bot); lastGoalPos = null;
     try {
       await bot.equip(item, 'hand');
-      await bot.lookAt(wb.position.offset(0.5, 1.0, 0.5), false);
+      await bot.lookAt(wb.position.offset(0.5, 1.0, 0.5), true);
       try { await Promise.race([bot.placeEntity(wb, UP), sleep(2200).then(() => { throw new Error('t'); })]); }
       catch { bot.activateItem(); }
       await sleep(320);
@@ -252,6 +264,67 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     return false;
   }
 
+  function triggerUnstick(dest = null) {
+    const now = Date.now();
+    if (now < recoverUntil || !bot.entity) return;
+    recoverUntil = now + 550;
+    stuckSince = now;
+    stuckPos = bot.entity.position.clone();
+    stuckCount++;
+    lastGoalPos = null; lastGoalKey = '';
+    stopPathfinder(bot);
+
+    if (dest) {
+      const dx = dest.x - bot.entity.position.x, dz = dest.z - bot.entity.position.z;
+      bot.look(Math.atan2(-dx, -dz), 0, true).catch(() => {});
+    }
+    const dir = stuckCount % 2 === 0 ? 'left' : 'right';
+    bot.setControlState('forward', true);
+    bot.setControlState('jump', true);
+    bot.setControlState(dir, true);
+    setTimeout(() => {
+      if (!alive) return;
+      safeClearControl(bot, 'forward');
+      safeClearControl(bot, 'jump');
+      safeClearControl(bot, dir);
+    }, 450);
+  }
+
+  function checkStuck(dest) {
+    const now = Date.now();
+    if (now < recoverUntil || !bot.entity) return true;
+    const pos = bot.entity.position;
+    if (!stuckPos || pos.distanceTo(stuckPos) > 0.45) {
+      stuckPos = pos.clone();
+      stuckSince = now;
+      return false;
+    }
+    if (dest && pos.distanceTo(dest) > 3.0 && now - stuckSince > 2200) {
+      triggerUnstick(dest);
+      return true;
+    }
+    return false;
+  }
+
+  function setDebouncedGoal(kind, dest, range = 2) {
+    const now = Date.now();
+    const rx = Math.floor(dest.x), ry = Math.floor(dest.y), rz = Math.floor(dest.z);
+    const key = `${kind}:${rx},${ry},${rz}`;
+    const moved = !lastGoalPos || lastGoalPos.distanceTo(dest) >= 2.5;
+    if (bot.pathfinder.goal && lastGoalKey === key) return;
+    if (bot.pathfinder.goal && !moved && now - lastGoalSetAt < 1200) return;
+    if (bot.pathfinder.goal && now - lastGoalSetAt < 650) return;
+
+    lastGoalPos = dest.clone();
+    lastGoalKey = key;
+    lastGoalSetAt = now;
+    if (kind === 'near') {
+      bot.pathfinder.setGoal(new GoalNear(rx, ry, rz, range), false);
+    } else {
+      bot.pathfinder.setGoal(new GoalXZ(rx, rz), false);
+    }
+  }
+
   function tickSprintJump() {
     if (!config.sprintJump || !bot.entity || boatActive || inSwim || bot.entity.isInWater) return;
     const now = Date.now(), pos = bot.entity.position;
@@ -259,7 +332,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     lastSamplePos = pos.clone(); lastSampleAt = now;
     if (now < rubberbandUntil || !bot.pathfinder?.isMoving?.()) return;
     bot.setControlState('sprint', true);
-    if (bot.entity.onGround && now - lastJumpAt > 440 && (bot.food ?? 20) > 6 && isAir(bot.blockAt(pos.offset(0, 2.2, 0))) && !isHazardBlock(bot.blockAt(pos.offset(0, -1, 0)))) {
+    if (bot.entity.onGround && now - lastJumpAt > 460 && (bot.food ?? 20) > 6 && isAir(bot.blockAt(pos.offset(0, 2.2, 0))) && !isHazardBlock(bot.blockAt(pos.offset(0, -1, 0)))) {
       lastJumpAt = now;
       bot.setControlState('jump', true);
       setTimeout(() => { if (alive) safeClearControl(bot, 'jump'); }, 105);
@@ -273,7 +346,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
       else return lastClue.pos;
     }
     const cands = [...mem.values()].filter(m => m.lastPos && now - m.lastSeenAt < (config.trackTimeoutMs || 60000) * 3)
-      .sort((a, b) => (prefName && a.username === prefName ? -1 : prefName && b.username === prefName ? 1 : b.lastSeenAt - a.lastSeenAt));
+      .sort((a, b) => (prefName && (a.username === prefName || a.configName === prefName) ? -1 : prefName && (b.username === prefName || b.configName === prefName) ? 1 : b.lastSeenAt - a.lastSeenAt));
     if (cands.length) {
       const m = cands[0];
       if (bot.entity.position.distanceTo(m.lastPos) > 8) return m.lastPos;
@@ -283,7 +356,6 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
         return new Vec3(m.lastPos.x + (m.vel.x / vLen) * push, bot.entity.position.y, m.lastPos.z + (m.vel.z / vLen) * push);
       }
     }
-    // Throttled clue block scan (max once every 2.5s, radius 32 so keepalive never stalls)
     if (now - lastClueScanAt > 2500) {
       lastClueScanAt = now;
       const cb = bot.findBlock({ matching: b => Boolean(b?.position && CLUE_BLOCKS.has(b.name) && !isRecentBotEdit(bot, b.position, 60000)), maxDistance: 32 });
@@ -304,7 +376,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
   async function chaseTarget(target, { strategy = 'HUNT' } = {}) {
     if (!alive || !bot.entity) return false;
     if (portalUntil > 0) {
-      if (Date.now() < portalUntil) { bot.pathfinder?.setGoal(null); bot.clearControlStates(); return true; }
+      if (Date.now() < portalUntil) { stopPathfinder(bot); bot.clearControlStates(); return true; }
       portalUntil = 0;
     }
     if (strategy === 'AMBUSH_PORTAL') {
@@ -313,11 +385,11 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
         if (bot.entity.position.distanceTo(p) <= 1.8) {
           portalDimBefore = bot.game?.dimension || 'overworld';
           portalUntil = Date.now() + 6500;
-          bot.pathfinder?.setGoal(null); bot.clearControlStates(); currentMode = 'PORTAL_CROSS';
+          stopPathfinder(bot); bot.clearControlStates(); currentMode = 'PORTAL_CROSS';
           onStatus('Holding in portal to follow runner...');
           return true;
         }
-        bot.pathfinder.setGoal(new GoalNear(p.x, p.y, p.z, 1), true);
+        setDebouncedGoal('near', p, 1);
         currentMode = 'PORTAL_APPROACH';
         return true;
       }
@@ -342,19 +414,25 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     if (boatActive && bot.vehicle) { boatTarget = dest.clone(); return true; }
     if (hasBoat(bot) && waterAhead(dest, 28) >= 12 && await tryDeployBoat(dest)) return true;
     if (tickSprintSwim(dest)) return true;
+    if (checkStuck(dest)) return true;
 
     if (target?.entity?.position && strategy !== 'CUT_OFF') {
       currentMode = 'CHASE';
-      bot.pathfinder.setGoal(new GoalFollow(target.entity, 2), true);
+      setDebouncedGoal('near', dest, 2);
     } else {
       currentMode = strategy === 'CUT_OFF' ? 'CUT_OFF' : 'SEARCH';
-      bot.pathfinder.setGoal(new GoalXZ(Math.floor(dest.x), Math.floor(dest.z)), true);
+      setDebouncedGoal('xz', dest);
     }
     tickSprintJump();
     return true;
   }
 
-  function stop() { stopBoatLoop(); stopSwim(); portalUntil = 0; bot.pathfinder?.setGoal(null); currentMode = 'IDLE'; }
+  function stop() {
+    stopBoatLoop(); stopSwim(); portalUntil = 0;
+    lastGoalPos = null; lastGoalKey = ''; stuckPos = null;
+    stopPathfinder(bot);
+    currentMode = 'IDLE';
+  }
   function destroy() { alive = false; stop(); }
 
   return {
