@@ -1,15 +1,15 @@
 {
   "name": "minecraft-manhunt-terminator",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Fair-play Mineflayer Manhunt hunter bot with crafting, mining, smelting, PvP, and portal tracking",
+  "description": "Mineflayer Manhunt hunter bot with multi-runner tracking, sprint-jumping, water rescue, PvP, and optional free LLM strategic brain",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "node index.js",
-    "check": "node --check index.js && node --check src/utils.js && node --check src/crafting.js && node --check src/mining.js && node --check src/survival.js && node --check src/combat.js && node --check src/chase.js",
+    "check": "node --check index.js && node --check src/utils.js && node --check src/brain.js && node --check src/crafting.js && node --check src/mining.js && node --check src/survival.js && node --check src/combat.js && node --check src/chase.js",
     "test": "node --test test/bot.test.js"
   },
   "dependencies": {
