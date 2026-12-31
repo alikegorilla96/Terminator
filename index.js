@@ -301,10 +301,19 @@ async function runTick() {
 
         if (!allowBriefGear) {
           lastGatherWindowStart = 0;
-          if (distance <= config.combatRange) {
+          const effectiveCombatRange =
+            decision.aggression === 'aggressive' ? config.combatRange + 4 :
+            decision.aggression === 'cautious' ? Math.max(8, config.combatRange - 4) :
+            config.combatRange;
+
+          if (distance <= effectiveCombatRange) {
             mode = 'COMBAT';
             chase.pause();
             await combat.attack(target);
+          } else if (decision.strategy === 'CUT_OFF') {
+            mode = 'INTERCEPT';
+            combat.stop();
+            chase.intercept(target);
           } else {
             mode = 'CHASE';
             combat.stop();
