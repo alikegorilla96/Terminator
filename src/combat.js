@@ -1,8 +1,8 @@
 import pathfinderApi from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
-import { bestItem, countItems, hasFood, itemScore, safeClearControl } from './utils.js';
+import { bestItem, countItems, hasFood, itemScore, safeClearControl, stopPathfinder } from './utils.js';
 
-const { GoalFollow } = pathfinderApi.goals;
+const { GoalNear } = pathfinderApi.goals;
 
 const weaponCd = (n = '') => /_sword$/.test(n) ? 625 : /_axe$/.test(n) ? 1000 : n === 'trident' ? 910 : 500;
 const isBlocking = (e) => typeof e?.metadata?.[8] === 'number' && (e.metadata[8] & 0x01) !== 0 && (e.equipment || []).some(i => i?.name === 'shield');
@@ -10,6 +10,7 @@ const isBlocking = (e) => typeof e?.metadata?.[8] === 'number' && (e.metadata[8]
 export function createCombatController(bot, config, { onStatus = () => {} } = {}) {
   let alive = true, owner = 'NONE';
   let lastAtk = 0, lastEquip = 0, strafe = 1, lastFlip = 0, wTapUntil = 0, shieldUntil = 0, bowUntil = 0;
+  let lastGoalPos = null, lastGoalSetAt = 0;
   const shieldDisabled = new Map();
 
   bot._client?.on?.('entity_status', (pkt) => {
@@ -23,11 +24,16 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
 
   function setOwner(next) {
     if (owner === next) return;
-    if (owner === 'PATHFINDER') { bot.pathfinder?.setGoal(null); bot.pathfinder?.stop?.(); }
+    if (owner === 'PATHFINDER') { stopPathfinder(bot); lastGoalPos = null; }
     if (owner === 'MANUAL_PVP' || owner === 'KITE') {
       for (const c of ['forward', 'back', 'left', 'right', 'sprint', 'jump']) safeClearControl(bot, c);
     }
     owner = next;
+  }
+
+  function aimFast(pos) {
+    if (!pos || !bot.entity || bot.vehicle) return;
+    bot.lookAt(pos, true).catch(() => {});
   }
 
   async function equipWeapon(preferAxe = false) {
@@ -63,7 +69,7 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     if (nearest.distance > 11) { setOwner('NONE'); return false; }
     setOwner('KITE');
     const away = bot.entity.position.minus(nearest.pos);
-    bot.look(Math.atan2(-away.x, -away.z), 0, false).catch(() => {});
+    bot.look(Math.atan2(-away.x, -away.z), 0, true).catch(() => {});
     bot.setControlState('forward', true);
     bot.setControlState('sprint', true);
     if (bot.entity.onGround && nearest.distance < 7) {
@@ -82,7 +88,7 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     if (creeper) {
       setOwner('KITE');
       const away = bot.entity.position.minus(creeper.position);
-      bot.look(Math.atan2(-away.x, -away.z), 0, false).catch(() => {});
+      bot.look(Math.atan2(-away.x, -away.z), 0, true).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', true);
       if (hasShield() && !isDisabled(bot.entity.id)) {
         try { bot.activateItem(true); shieldUntil = now + 800; } catch {}
@@ -96,7 +102,7 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     const esc = antiSandwich(runners);
     if (esc) {
       setOwner('KITE');
-      bot.look(Math.atan2(-esc.x, -esc.z), 0, false).catch(() => {});
+      bot.look(Math.atan2(-esc.x, -esc.z), 0, true).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', true);
       if (bot.entity.onGround) { bot.setControlState('jump', true); setTimeout(() => { if (alive) safeClearControl(bot, 'jump'); }, 100); }
       onStatus('Escaping 1v2 sandwich!');
@@ -110,7 +116,7 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     if (bow && countItems(bot, i => /arrow$/.test(i.name)) > 0 && dist >= 14 && dist <= 32 && hasLoS(ent)) {
       setOwner('MANUAL_PVP');
       if (bot.heldItem?.type !== bow.type) await bot.equip(bow, 'hand').catch(() => {});
-      await bot.lookAt(ent.position.offset(0, 1.3 + dist * 0.035, 0), false).catch(() => {});
+      aimFast(ent.position.offset(0, 1.3 + dist * 0.035, 0));
       if (!bowUntil) { try { bot.activateItem(); bowUntil = now + 950; } catch {} }
       else if (now >= bowUntil) { try { bot.deactivateItem(); } catch {} bowUntil = 0; }
       return true;
@@ -119,15 +125,20 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     const enemyBlocking = isBlocking(ent) && !isDisabled(ent.id);
     await equipWeapon(enemyBlocking);
 
-    if (dist > 5.0 || !hasLoS(ent)) {
+    if (dist > 5.2 || !hasLoS(ent)) {
       setOwner('PATHFINDER');
-      bot.pathfinder.setGoal(new GoalFollow(ent, 2), true);
+      const moved = !lastGoalPos || ent.position.distanceTo(lastGoalPos) >= 2.2;
+      if (!bot.pathfinder.goal || (moved && now - lastGoalSetAt >= 600)) {
+        lastGoalPos = ent.position.clone();
+        lastGoalSetAt = now;
+        bot.pathfinder.setGoal(new GoalNear(Math.floor(ent.position.x), Math.floor(ent.position.y), Math.floor(ent.position.z), 2), false);
+      }
       if (bot.entity.onGround && !bot.entity.isInWater && (bot.food ?? 20) > 6) bot.setControlState('sprint', true);
       return true;
     }
 
     setOwner('MANUAL_PVP');
-    await bot.lookAt(ent.position.offset(0, 1.35, 0), false).catch(() => {});
+    aimFast(ent.position.offset(0, 1.35, 0));
     if (now - lastFlip > 1100 + Math.random() * 500) { strafe = -strafe; lastFlip = now; }
 
     if (now < wTapUntil) {
@@ -169,6 +180,7 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
 
   function stop() {
     setOwner('NONE');
+    lastGoalPos = null;
     if (shieldUntil || bowUntil) { shieldUntil = 0; bowUntil = 0; try { bot.deactivateItem(); } catch {} }
   }
 
