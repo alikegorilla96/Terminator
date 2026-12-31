@@ -63,14 +63,13 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     if (nearest.distance > 11) { setOwner('NONE'); return false; }
     setOwner('KITE');
     const away = bot.entity.position.minus(nearest.pos);
-    bot.look(Math.atan2(-away.x, -away.z), 0, true).catch(() => {});
+    bot.look(Math.atan2(-away.x, -away.z), 0, false).catch(() => {});
     bot.setControlState('forward', true);
     bot.setControlState('sprint', true);
     if (bot.entity.onGround && nearest.distance < 7) {
       bot.setControlState('jump', true);
       setTimeout(() => { if (alive) safeClearControl(bot, 'jump'); }, 100);
     }
-    if (nearest.distance >= 6 && hasFood(bot) && !bot.autoEat?.isEating) bot.autoEat?.eat?.().catch(() => {});
     return true;
   }
 
@@ -79,28 +78,25 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     const now = Date.now();
     if (shieldUntil > 0 && now >= shieldUntil) { shieldUntil = 0; try { bot.deactivateItem(); } catch {} }
 
-    // 1. Creeper defense
     const creeper = bot.nearestEntity(e => e?.name === 'creeper' && e.position && bot.entity.position.distanceTo(e.position) <= 4.5);
     if (creeper) {
       setOwner('KITE');
       const away = bot.entity.position.minus(creeper.position);
-      bot.look(Math.atan2(-away.x, -away.z), 0, true).catch(() => {});
+      bot.look(Math.atan2(-away.x, -away.z), 0, false).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', true);
-      if (hasShield() && !isDisabled(bot.entity.id) && !bot.autoEat?.isEating) {
+      if (hasShield() && !isDisabled(bot.entity.id)) {
         try { bot.activateItem(true); shieldUntil = now + 800; } catch {}
       }
       return true;
     }
 
-    // 2. Low-HP kite-eat
     const retreatHp = aggression === 'aggressive' ? Math.max(5, (config.retreatHealth || 7) - 2) : (config.retreatHealth || 7);
     if (bot.health <= retreatHp && hasFood(bot)) return tickRetreatAndKite(runners);
 
-    // 3. 1v2 anti-sandwich escape
     const esc = antiSandwich(runners);
     if (esc) {
       setOwner('KITE');
-      bot.look(Math.atan2(-esc.x, -esc.z), 0, true).catch(() => {});
+      bot.look(Math.atan2(-esc.x, -esc.z), 0, false).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', true);
       if (bot.entity.onGround) { bot.setControlState('jump', true); setTimeout(() => { if (alive) safeClearControl(bot, 'jump'); }, 100); }
       onStatus('Escaping 1v2 sandwich!');
@@ -110,22 +106,19 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     const ent = targetRunner.entity;
     const dist = bot.entity.position.distanceTo(ent.position);
 
-    // 4. Bow pressure at 14-32m
     const bow = bestItem(bot, /^bow$/);
-    if (bow && countItems(bot, i => /arrow$/.test(i.name)) > 0 && dist >= 14 && dist <= 32 && hasLoS(ent) && !bot.autoEat?.isEating) {
+    if (bow && countItems(bot, i => /arrow$/.test(i.name)) > 0 && dist >= 14 && dist <= 32 && hasLoS(ent)) {
       setOwner('MANUAL_PVP');
       if (bot.heldItem?.type !== bow.type) await bot.equip(bow, 'hand').catch(() => {});
-      await bot.lookAt(ent.position.offset(0, 1.3 + dist * 0.035, 0), true).catch(() => {});
+      await bot.lookAt(ent.position.offset(0, 1.3 + dist * 0.035, 0), false).catch(() => {});
       if (!bowUntil) { try { bot.activateItem(); bowUntil = now + 950; } catch {} }
       else if (now >= bowUntil) { try { bot.deactivateItem(); } catch {} bowUntil = 0; }
       return true;
     } else if (bowUntil) { try { bot.deactivateItem(); } catch {} bowUntil = 0; }
 
-    // 5. Axe for shield break, otherwise best weapon
     const enemyBlocking = isBlocking(ent) && !isDisabled(ent.id);
     await equipWeapon(enemyBlocking);
 
-    // 6. Strict Single-Owner FSM (> 5m or blocked LoS -> PATHFINDER; <= 5m -> MANUAL_PVP)
     if (dist > 5.0 || !hasLoS(ent)) {
       setOwner('PATHFINDER');
       bot.pathfinder.setGoal(new GoalFollow(ent, 2), true);
@@ -134,7 +127,7 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     }
 
     setOwner('MANUAL_PVP');
-    await bot.lookAt(ent.position.offset(0, 1.35, 0), true).catch(() => {});
+    await bot.lookAt(ent.position.offset(0, 1.35, 0), false).catch(() => {});
     if (now - lastFlip > 1100 + Math.random() * 500) { strafe = -strafe; lastFlip = now; }
 
     if (now < wTapUntil) {
@@ -161,14 +154,14 @@ export function createCombatController(bot, config, { onStatus = () => {} } = {}
     if (dist <= 3.15 && ready) {
       if (shieldUntil) { shieldUntil = 0; try { bot.deactivateItem(); } catch {} }
       if (falling) {
-        bot.setControlState('sprint', false); // Required for true 1.5x falling crit!
+        bot.setControlState('sprint', false);
         bot.attack(ent);
       } else {
         bot.attack(ent);
         wTapUntil = now + 115;
       }
       lastAtk = now;
-    } else if (dist <= 3.8 && !ready && hasShield() && !isDisabled(bot.entity.id) && !shieldUntil && !bot.autoEat?.isEating && now - lastAtk > 180) {
+    } else if (dist <= 3.8 && !ready && hasShield() && !isDisabled(bot.entity.id) && !shieldUntil && now - lastAtk > 180) {
       try { bot.activateItem(true); shieldUntil = now + 240; } catch {}
     }
     return true;
