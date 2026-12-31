@@ -1,10 +1,14 @@
 {
   "host": "your-server.aternos.me",
-  "port": 25565,
-  "version": false,
-  "username": "BotUsername",
+  "port": null,
+  "version": "1.21.11",
+  "username": "TerminatorBot",
   "auth": "microsoft",
   "runners": ["Runner1", "Runner2"],
   "headStartSeconds": 30,
-  "owner": "Runner1"
+  "owner": "Runner1",
+  "gatherDuringHeadStart": true,
+  "combatRange": 20,
+  "retreatHealth": 6,
+  "chatAnnouncements": true
 }
