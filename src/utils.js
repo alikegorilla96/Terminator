@@ -38,6 +38,22 @@ export const isHazardBlock = (b) => Boolean(b && HAZARD_BLOCKS.has(b.name));
 export const isLiquidBlock = (b) => Boolean(b && LIQUID_BLOCKS.has(b.name));
 export const posKey = (p) => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
 
+export function findOnlinePlayer(bot, name) {
+  const players = bot?.players || {};
+  if (players[name]) return players[name];
+  const want = String(name || '').toLowerCase();
+  for (const [k, p] of Object.entries(players)) {
+    if (k.toLowerCase() === want) return p;
+  }
+  return null;
+}
+
+export function stopPathfinder(bot) {
+  if (!bot?.pathfinder) return;
+  try { bot.pathfinder.setGoal(null); } catch {}
+  try { bot.pathfinder.stop?.(); } catch {}
+}
+
 export function recordBotBlockEdit(bot, pos) {
   if (!bot || !pos) return;
   if (!bot._recentEdits) bot._recentEdits = new Map();
@@ -61,9 +77,6 @@ export function sanitizeChatText(text, maxLen = 230) {
   return String(text || '').replace(/[\r\n\t]+/g, ' ').replace(/§[0-9a-fk-or]/gi, '').replace(/§/g, '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
-/**
- * Extracts a clean human-readable message from Paper/1.21.11 JSON or NBT kick packets.
- */
 export function parseKickReason(reason) {
   if (!reason) return 'unknown reason';
   if (typeof reason === 'string') {
@@ -83,11 +96,6 @@ export function parseKickReason(reason) {
   return String(reason);
 }
 
-/**
- * Aternos/Paper-safe priority chat reporter.
- * Logs to PowerShell in lockstep when chat messages actually send so countdowns
- * and status timestamps ALWAYS match between PowerShell and Minecraft chat.
- */
 export function createChatReporter(bot, { enabled = true, verbose = true, minIntervalMs = 2200, maxPer10s = 3, maxPer60s = 18 } = {}) {
   let chatEnabled = Boolean(enabled);
   let verboseMode = Boolean(verbose);
@@ -229,13 +237,13 @@ export async function placeItemNearBot(bot, itemName, timeoutMs = 4500) {
   if (!item || !bot.entity) return null;
   const origin = bot.entity.position.floored();
   let ground = null;
-  outer: for (let r = 1; r <= 3; r++) {
+  outer: for (let r = 2; r <= 3; r++) {
     for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) {
       if (Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
       for (let dy = -1; dy <= 1; dy++) {
         const g = bot.blockAt(origin.offset(dx, dy - 1, dz));
         const s = bot.blockAt(origin.offset(dx, dy, dz));
-        if (g?.boundingBox === 'block' && s && (s.name === 'air' || s.name === 'cave_air') && s.position.distanceTo(bot.entity.position) >= 1.15) {
+        if (g?.boundingBox === 'block' && s && (s.name === 'air' || s.name === 'cave_air') && s.position.distanceTo(bot.entity.position) >= 1.6) {
           ground = g; break outer;
         }
       }
@@ -246,7 +254,7 @@ export async function placeItemNearBot(bot, itemName, timeoutMs = 4500) {
   let timer;
   try {
     await bot.equip(item, 'hand');
-    await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), false);
+    await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), true);
     await Promise.race([bot.placeBlock(ground, UP), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), timeoutMs); })]);
     recordBotBlockEdit(bot, targetPos);
     const placed = bot.blockAt(targetPos);
