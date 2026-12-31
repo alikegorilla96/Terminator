@@ -1,28 +1,36 @@
 {
-  "host": "your-server.aternos.me",
-  "port": null,
+  "host": "yourserver.aternos.me",
+  "port": 25565,
   "version": "1.21.11",
-  "username": "TerminatorBot",
-  "auth": "microsoft",
-  "runners": ["Runner1", "Runner2"],
+  "auth": "offline",
+  "username": "Terminator",
+  "owner": "RunnerOne",
+  "runners": [
+    "RunnerOne",
+    "RunnerTwo"
+  ],
   "headStartSeconds": 30,
-  "owner": "Runner1",
   "gatherDuringHeadStart": true,
   "combatRange": 16,
-  "retreatHealth": 6,
+  "retreatHealth": 7,
   "chatAnnouncements": true,
+  "chatStatusUpdates": true,
   "sprintJump": true,
   "trackTimeoutMs": 60000,
-  "searchRadius": 120,
+  "searchRadius": 140,
   "llm": {
-    "enabled": false,
+    "enabled": true,
     "provider": "groq",
-    "model": "llama-3.3-70b-versatile",
-    "fallbackModel": "llama-3.1-8b-instant",
+    "model": "qwen/qwen3.8-27b",
+    "fallbackModels": [
+      "openai/gpt-oss-20b",
+      "openai/gpt-oss-120b"
+    ],
     "apiKey": "",
     "baseUrl": "",
-    "decisionIntervalMs": 8000,
-    "timeoutMs": 4000,
+    "decisionIntervalMs": 22000,
+    "urgentCooldownMs": 8000,
+    "timeoutMs": 3500,
     "enableTaunts": true
   }
 }
