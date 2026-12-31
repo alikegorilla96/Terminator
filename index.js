@@ -1,10 +1,12 @@
 import readline from 'node:readline';
 import mineflayer from 'mineflayer';
 import pathfinderApi from 'mineflayer-pathfinder';
-import { plugin as collectBlockPlugin } from 'mineflayer-collectblock';
 import armorManager from 'mineflayer-armor-manager';
 
-import { HAZARD_BLOCKS, createChatReporter, getGearStatus, loadConfig, parseKickReason, sanitizeChatText, sleep } from './src/utils.js';
+import {
+  HAZARD_BLOCKS, createChatReporter, findOnlinePlayer, getGearStatus,
+  loadConfig, parseKickReason, sanitizeChatText, sleep, stopPathfinder
+} from './src/utils.js';
 import { createBrain } from './src/brain.js';
 import { craftAvailable, smeltAvailable } from './src/crafting.js';
 import { fillWaterBucket, mineNextResource } from './src/mining.js';
@@ -15,14 +17,12 @@ import { createSurvivalController } from './src/survival.js';
 const { pathfinder, Movements } = pathfinderApi;
 const config = loadConfig(new URL('./config.json', import.meta.url));
 const FATAL_KICK_RX = /already (logged|connected)|banned|whitelist|not white-listed|outdated|invalid session|failed to verify/i;
-const TRANSIENT_SOCKET_CODES = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ERR_STREAM_DESTROYED']);
 
 let reconnectAttempts = 0;
 let reconnectTimer = null;
 let activeCommandHandler = null;
 const recentDisconnects = [];
 
-// Allow typing !start, !brain, !status, !gear, !stop directly in PowerShell too!
 if (process.stdin && process.stdin.isTTY) {
   const rl = readline.createInterface({ input: process.stdin });
   rl.on('line', (line) => {
@@ -50,7 +50,6 @@ function createBotInstance() {
   let lastKickReason = '';
 
   bot.loadPlugin(pathfinder);
-  bot.loadPlugin(collectBlockPlugin);
   bot.loadPlugin(armorManager);
 
   const reporter = createChatReporter(bot, { enabled: config.chatStatusUpdates !== false, verbose: config.chatAnnouncements !== false });
@@ -58,8 +57,16 @@ function createBotInstance() {
 
   let brain = null, chase = null, combat = null, survival = null;
   let matchActive = false, headStartEndsAt = 0, headStartTimer = null, announced = new Set();
-  let lastGearWindowAt = 0, lastHeartbeatAt = 0, lastMode = '';
+  let lastGearWindowAt = 0, lastHeartbeatAt = 0, lastMode = '', activeController = 'IDLE';
   let lastCmdKey = '', lastCmdAt = 0;
+
+  function switchController(next) {
+    if (activeController === next) return;
+    if (activeController === 'CHASE') chase?.stop();
+    if (activeController === 'COMBAT' || activeController === 'RETREAT') combat?.stop();
+    if (activeController === 'GEAR') { stopPathfinder(bot); try { bot.stopDigging?.(); } catch {} }
+    activeController = next;
+  }
 
   function clearHeadStartTimer() {
     if (headStartTimer) { clearInterval(headStartTimer); headStartTimer = null; }
@@ -78,8 +85,7 @@ function createBotInstance() {
       if (remMs <= 0) {
         clearHeadStartTimer();
         headStartEndsAt = 0;
-        bot.pathfinder?.setGoal(null);
-        try { bot.stopDigging?.(); } catch {}
+        switchController('IDLE');
         reporter.send('HUNT', 'Head start over! Hunting now!', { priority: 0, dedup: false });
         const vis = chase?.updateRunnerObservations() || [];
         brain?.maybeThink(snapshot(vis, 'Headstart ended'), { urgent: true, preferSmart: true, onTaunt: t => reporter.send('AI', t, { priority: 3 }) });
@@ -101,12 +107,16 @@ function createBotInstance() {
     m.canDig = true;
     m.allow1by1towers = false;
     m.allowFreeMotion = false;
-    m.allowParkour = true;
+    m.allowParkour = false; // more reliable on Paper 1.21.11
     m.allowSprinting = true;
     m.canOpenDoors = true;
     m.maxDropDown = 4;
     m.placeCost = 12;
     m.liquidCost = 10;
+    // Note: single 'f' in mineflayer-pathfinder; keep only junk blocks so logs are never placed
+    m.scafoldingBlocks = ['dirt', 'cobblestone', 'cobbled_deepslate', 'netherrack']
+      .map(n => bot.registry?.itemsByName?.[n]?.id)
+      .filter(id => id !== undefined);
     for (const name of HAZARD_BLOCKS) {
       const id = bot.registry?.blocksByName?.[name]?.id;
       if (id !== undefined) m.blocksToAvoid.add(id);
@@ -138,7 +148,7 @@ function createBotInstance() {
     if (!alive || shouldAbort()) return false;
     if (await smeltAvailable(bot, shouldAbort)) { await craftAvailable(bot, { gearGoal: goal }); return true; }
     if (!alive || shouldAbort()) return false;
-    const mined = await mineNextResource(bot, { collectBlock: bot.collectBlock, shouldAbort, gearGoal: goal });
+    const mined = await mineNextResource(bot, { shouldAbort, gearGoal: goal });
     if (mined && alive && !shouldAbort()) await craftAvailable(bot, { gearGoal: goal });
     return mined;
   }
@@ -147,17 +157,25 @@ function createBotInstance() {
     if (mode !== lastMode) { lastMode = mode; reporter.send('MODE', `${mode}: ${detail}`, { priority: 1 }); }
   };
 
+  function matchRunnerByTarget(vis, targetName) {
+    if (!targetName) return vis[0] || null;
+    const want = String(targetName).toLowerCase();
+    return vis.find(r => r.username.toLowerCase() === want || r.configName.toLowerCase() === want) || vis[0] || null;
+  }
+
   async function runMainLoop() {
     while (alive && bot.entity) {
       try {
-        if (!matchActive) { await sleep(400); continue; }
+        if (!matchActive) { switchController('IDLE'); await sleep(400); continue; }
         await survival.maintainEquipment();
         const vis = chase.updateRunnerObservations();
         const now = Date.now();
 
         if (headStartEndsAt > 0 && now < headStartEndsAt) {
           if (config.gatherDuringHeadStart !== false) {
-            await gearStep('stone', () => !alive || !matchActive || headStartEndsAt === 0 || Date.now() >= headStartEndsAt);
+            switchController('GEAR');
+            const didWork = await gearStep('stone', () => !alive || !matchActive || headStartEndsAt === 0 || Date.now() >= headStartEndsAt);
+            if (!didWork) await sleep(250);
           } else {
             await sleep(250);
           }
@@ -177,8 +195,8 @@ function createBotInstance() {
         }
 
         if (vis.length && nearestDist <= (config.combatRange || 16) && decision.strategy !== 'RETREAT_AND_REGROUP') {
-          chase.stop();
-          const target = vis.find(r => r.username === decision.target) || vis[0];
+          switchController('COMBAT');
+          const target = matchRunnerByTarget(vis, decision.target);
           setMode('COMBAT', `Engaging ${target.username} (${Math.round(target.distance)}m)`);
           await combat.engage(target, vis, { aggression: decision.aggression });
           await sleep(80);
@@ -186,7 +204,7 @@ function createBotInstance() {
         }
 
         if (decision.strategy === 'RETREAT_AND_REGROUP') {
-          chase.stop();
+          switchController('RETREAT');
           setMode('RETREAT', decision.reason);
           if (vis.length) {
             combat.tickRetreatAndKite(vis);
@@ -203,7 +221,7 @@ function createBotInstance() {
         const wantsGear = needsStarter || hasPendingIron || (decision.strategy === 'GEAR_UP' && nearestDist > 14) || (!g.isWellGeared && nearestDist > 34 && now - lastGearWindowAt > 65000);
 
         if (wantsGear) {
-          combat.stop(); chase.stop();
+          switchController('GEAR');
           const goal = needsStarter ? 'stone' : (decision.gearGoal !== 'none' ? decision.gearGoal : 'iron');
           setMode('GEAR_UP', `Upgrading (${goal}, score ${g.gearScore}/100)`);
           const ok = await gearStep(goal, () => !alive || !matchActive || (chase.updateRunnerObservations()[0]?.distance ?? Infinity) <= (needsStarter ? 10 : 16));
@@ -211,8 +229,8 @@ function createBotInstance() {
           lastGearWindowAt = now;
         }
 
-        combat.stop();
-        const chosen = vis.find(r => r.username === decision.target) || vis[0] || null;
+        switchController('CHASE');
+        const chosen = matchRunnerByTarget(vis, decision.target);
         setMode(decision.strategy, chosen ? `Tracking ${chosen.username} (${Math.round(chosen.distance)}m)` : (decision.reason || 'Searching'));
         await chase.chaseTarget(chosen, { strategy: decision.strategy });
         await sleep(150);
@@ -227,7 +245,7 @@ function createBotInstance() {
     const text = sanitizeChatText(rawText, 120);
     if (!text.startsWith('!')) return;
 
-    const allowed = new Set([String(config.owner || '').toLowerCase(), ...(config.runners || []).map(r => String(r).toLowerCase())]);
+    const allowed = new Set([config.owner, ...(config.runners || [])].filter(Boolean).map(s => s.toLowerCase()));
     if (sender && !allowed.has(sender.toLowerCase())) {
       console.log(`[CMD IGNORED] "${sender}" tried "${text}" (add "${sender}" to config.json owner/runners)`);
       return;
@@ -254,7 +272,7 @@ function createBotInstance() {
       }
       case '!stop':
         matchActive = false; headStartEndsAt = 0; clearHeadStartTimer();
-        combat?.stop(); chase?.stop(); bot.clearControlStates();
+        switchController('IDLE'); bot.clearControlStates();
         reporter.send('CMD', 'Manhunt paused. Say !start to resume.', { priority: 0, dedup: false });
         break;
       case '!status': {
@@ -281,12 +299,13 @@ function createBotInstance() {
         break;
       }
       case '!hunt': {
-        const a = args[0];
+        const a = args.join(' ');
         if (!a || a.toLowerCase() === 'auto') {
           brain.clearOverrides();
           reporter.send('CMD', 'Target lock cleared (auto mode).', { priority: 0, dedup: false });
         } else {
-          const m = (config.runners || []).find(r => r.toLowerCase() === a.toLowerCase()) || a;
+          const online = findOnlinePlayer(bot, a);
+          const m = online?.username || (config.runners || []).find(r => r.toLowerCase() === a.toLowerCase()) || a;
           matchActive = true; headStartEndsAt = 0; clearHeadStartTimer();
           brain.setForcedTarget(m);
           reporter.send('CMD', `Locked onto ${m} and hunting now!`, { priority: 0, dedup: false });
@@ -317,16 +336,27 @@ function createBotInstance() {
   bot.on('chat', (u, m) => { if (u !== bot.username) handleCommand(u, m); });
   bot.on('messagestr', (m) => {
     const clean = sanitizeChatText(m, 260);
-    // Matches &lt;Name&gt; !cmd, [Name] !cmd, [Rank] Name: !cmd, Name » !cmd, Name -> !cmd
-    const hit = clean.match(/(?:<([A-Za-z0-9_.]{3,16})>|\[([A-Za-z0-9_.]{3,16})\]|([A-Za-z0-9_.]{3,16})\s*(?::|»|->|>))\s*(![a-zA-Z0-9_ .-]+)$/);
-    const sender = hit?.[1] || hit?.[2] || hit?.[3];
+    const hit = clean.match(/(?:<([A-Za-z0-9_]{3,16})>|\[([A-Za-z0-9_]{3,16})\]|([A-Za-z0-9_]{3,16})\s*(?::|»|->|>))\s*(![a-zA-Z0-9_ -]+)$/);
+    const sender = (hit?.[1] || hit?.[2] || hit?.[3] || '').trim();
     if (sender && sender !== bot.username) handleCommand(sender, hit[4]);
   });
 
   bot.once('spawn', () => {
     if (!alive) return;
     reconnectAttempts = 0;
+
+    // Critical Paper 1.21.11 hitbox epsilon fix (PrismarineJS/mineflayer#3913):
+    // Prevents server movement rejections / 50ms position teleports that glue the bot to 1-block ledges & walls.
+    if (bot.physics && bot.physics.playerHalfWidth === 0.3) {
+      bot.physics.playerHalfWidth = 0.30000003;
+      bot.physics.playerHeight = 1.80000018;
+    }
+
     bot.pathfinder.setMovements(buildMovements());
+    bot.pathfinder.thinkTimeout = 5000;
+    bot.pathfinder.tickTimeout = 40;
+    bot.pathfinder.searchRadius = 64;
+
     survival = createSurvivalController(bot, { onStatus: m => reporter.send('SURVIVAL', m, { priority: 2 }) });
     chase = createChaseController(bot, config, { onStatus: m => reporter.send('CHASE', m, { priority: 2 }) });
     combat = createCombatController(bot, config, { onStatus: m => reporter.send('PVP', m, { priority: 2 }) });
@@ -334,13 +364,14 @@ function createBotInstance() {
 
     setTimeout(() => {
       if (!alive) return;
-      reporter.send('READY', `Terminator v4.1 online! Brain: ${brain.isLlmReady ? 'Groq 2026' : 'heuristic'} | Say !start or !help`, { priority: 0, dedup: false });
+      reporter.send('READY', `Terminator v6 online! Brain: ${brain.isLlmReady ? 'Groq 2026' : 'heuristic'} | Say !start or !brain`, { priority: 0, dedup: false });
     }, 1500);
     runMainLoop();
   });
 
   bot.on('death', () => {
-    combat?.stop(); chase?.stop();
+    switchController('IDLE');
+    bot.clearControlStates();
     reporter.send('ALERT', 'Terminator died! Respawning...', { priority: 1, dedup: false });
     brain?.recordMemory('Died; need starter gear');
   });
@@ -351,10 +382,7 @@ function createBotInstance() {
     if (FATAL_KICK_RX.test(lastKickReason)) fatalKick = true;
   });
 
-  bot.on('error', (err) => {
-    if (TRANSIENT_SOCKET_CODES.has(err?.code)) return; // `end` logs the disconnect and owns reconnection.
-    console.error('[bot error]', err?.message || err);
-  });
+  bot.on('error', (err) => console.error('[bot error]', err?.message || err));
 
   bot.on('end', (reason) => {
     if (!alive) return;
