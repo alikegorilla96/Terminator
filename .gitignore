@@ -2,3 +2,5 @@ node_modules/
 .tools/
 *.log
 config.json
+.auth-cache/
+
