@@ -115,10 +115,11 @@ test('LLM brain resolves free providers, parses JSON responses, and falls back c
   assert.equal(groqMissingKey.ready, false);
 
   const parsed = parseBrainResponse(
-    '```json\n{"strategy":"FOCUS_TARGET","target":"runner2","gearGoal":"none","reason":"Closer and unshielded","taunt":"Found you!"}\n```',
+    '```json\n{"strategy":"CUT_OFF","target":"runner2","gearGoal":"none","aggression":"aggressive","reason":"Closer and unshielded","taunt":"Found you!"}\n```',
     ['Runner1', 'Runner2']
   );
-  assert.equal(parsed.strategy, 'FOCUS_TARGET');
+  assert.equal(parsed.strategy, 'CUT_OFF');
+  assert.equal(parsed.aggression, 'aggressive');
   assert.equal(parsed.target, 'Runner2');
   assert.equal(parsed.taunt, 'Found you!');
 
