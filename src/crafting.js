@@ -231,10 +231,10 @@ export async function smeltAvailable(bot, shouldAbort = () => false) {
     await furnace.putInput(toSmelt.type, null, amount);
     bot.emit('botLog', `Smelting ${amount}x ${toSmelt.name} using ${fuel.name}`);
 
-    const deadline = Date.now() + Math.min(30000, amount * 10500 + 2000);
+    const deadline = Date.now() + Math.min(24000, amount * 10500 + 2000);
     while (Date.now() < deadline) {
       if (shouldAbort()) break;
-      await sleep(500);
+      await sleep(400);
       const output = furnace.outputItem();
       if (output && output.count >= amount) break;
       if (!furnace.inputItem() && output) break;
