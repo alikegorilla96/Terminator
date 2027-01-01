@@ -1,6 +1,6 @@
 import pathfinderApi from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
-import { UP, findBoatItem, findOnlinePlayer, hasBoat, isHazardBlock, isRecentBotEdit, safeClearControl, sleep, stopPathfinder } from './utils.js';
+import { SCAFFOLD_NAMES, UP, findBoatItem, findItems, findOnlinePlayer, hasBoat, isHazardBlock, isRecentBotEdit, recordBotBlockEdit, safeClearControl, sleep, stopPathfinder } from './utils.js';
 
 const { GoalNear, GoalXZ } = pathfinderApi.goals;
 
@@ -27,6 +27,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
   let lastGoalPos = null, lastGoalKey = '', lastGoalSetAt = 0;
   let stuckPos = null, stuckSince = 0, recoverUntil = 0, stuckCount = 0;
   let inSwim = false, submergedAt = 0, surfaceUntil = 0, waterStuckAt = 0, waterProgPos = null;
+  let lastBridgeAttemptAt = 0;
   let boatTimer = null, boatMountedAt = 0, boatTarget = null, boatVel = new Vec3(0, 0, 0), lastBoatTryAt = 0, boatActive = false;
   let portalUntil = 0, portalDimBefore = null;
   let searchAngle = Math.random() * Math.PI * 2, searchStep = 0, searchGoal = null, searchGoalAt = 0;
@@ -162,7 +163,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
 
     if (isSolid(aheadFoot) && !isSolid(aheadHead)) {
       if (!inSwim) { stopPathfinder(bot); lastGoalPos = null; inSwim = true; }
-      bot.look(Math.atan2(-dx, -dz), 0.05, true).catch(() => {});
+      bot.look(Math.atan2(-dx, -dz), -0.12, true).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', true); bot.setControlState('jump', true);
       return true;
     }
@@ -177,7 +178,9 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
 
     const yaw = Math.atan2(-dx, -dz);
     if (now < surfaceUntil) {
-      bot.look(yaw, 0.45, true).catch(() => {});
+      // Mineflayer pitch is negative when looking up. Positive pitch points
+      // down and can keep the bot submerged while it tries to surface.
+      bot.look(yaw, -0.52, true).catch(() => {});
       bot.setControlState('forward', true); bot.setControlState('sprint', false); bot.setControlState('jump', true);
     } else if (!headUnder && isWater(bot.blockAt(pos.offset(0, -0.5, 0)))) {
       bot.look(yaw, -0.28, true).catch(() => {});
@@ -187,6 +190,56 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
       bot.setControlState('jump', false); bot.setControlState('forward', true); bot.setControlState('sprint', true);
     }
     return true;
+  }
+
+  async function tryBridgeToward(dest) {
+    if (!alive || !bot.entity?.onGround || bot.entity.isInWater || boatActive || !dest) return false;
+    const now = Date.now();
+    if (now - lastBridgeAttemptAt < 900 || Math.abs(dest.y - bot.entity.position.y) > 2.2) return false;
+    const pos = bot.entity.position;
+    const dx = dest.x - pos.x, dz = dest.z - pos.z;
+    if (Math.hypot(dx, dz) < 3.2) return false;
+
+    // Lay one block forward from the current support block when the next
+    // footing tile is missing. Keep this horizontal and grounded to avoid
+    // tower/flying checks on Paper.
+    const face = Math.abs(dx) >= Math.abs(dz)
+      ? new Vec3(Math.sign(dx), 0, 0)
+      : new Vec3(0, 0, Math.sign(dz));
+    const supportPos = new Vec3(Math.floor(pos.x), Math.floor(pos.y) - 1, Math.floor(pos.z));
+    const support = bot.blockAt(supportPos);
+    if (!isSolid(support)) return false;
+    const targetPos = support.position.plus(face);
+    const target = bot.blockAt(targetPos);
+    if (!isAir(target)) return false;
+    if (!isAir(bot.blockAt(targetPos.plus(UP))) || !isAir(bot.blockAt(targetPos.offset(0, 2, 0)))) return false;
+    if (isHazardBlock(bot.blockAt(targetPos.offset(0, -1, 0)))) return false;
+
+    const block = findItems(bot, item => SCAFFOLD_NAMES.has(item.name))
+      .sort((a, b) => (b.count || 0) - (a.count || 0))[0];
+    if (!block) return false;
+    lastBridgeAttemptAt = now;
+    stopPathfinder(bot);
+    lastGoalPos = null;
+    lastGoalKey = '';
+    try {
+      bot.setControlState('sneak', true);
+      await bot.equip(block, 'hand');
+      await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), true);
+      await Promise.race([
+        bot.placeBlock(support, face),
+        sleep(1400).then(() => { throw new Error('bridge_place_timeout'); })
+      ]);
+      const placed = bot.blockAt(targetPos);
+      if (!isSolid(placed)) return false;
+      recordBotBlockEdit(bot, targetPos);
+      onStatus(`Placed ${block.name} bridge block.`);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      safeClearControl(bot, 'sneak');
+    }
   }
 
   function stopBoatLoop() {
@@ -414,6 +467,7 @@ export function createChaseController(bot, config, { onStatus = () => {} } = {})
     if (boatActive && bot.vehicle) { boatTarget = dest.clone(); return true; }
     if (hasBoat(bot) && waterAhead(dest, 28) >= 12 && await tryDeployBoat(dest)) return true;
     if (tickSprintSwim(dest)) return true;
+    if (await tryBridgeToward(dest)) return true;
     if (checkStuck(dest)) return true;
 
     if (target?.entity?.position && strategy !== 'CUT_OFF') {
