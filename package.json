@@ -1,6 +1,6 @@
 {
   "name": "minecraft-manhunt-terminator",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "description": "Lean Mineflayer 4.39.1 Java 1.21.11 Manhunt Terminator bot with Groq 2026 brain",
   "type": "module",
   "main": "index.js",
