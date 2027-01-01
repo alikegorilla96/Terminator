@@ -364,7 +364,7 @@ function createBotInstance() {
 
     setTimeout(() => {
       if (!alive) return;
-      reporter.send('READY', `Terminator v6 online! Brain: ${brain.isLlmReady ? 'Groq 2026' : 'heuristic'} | Say !start or !brain`, { priority: 0, dedup: false });
+      reporter.send('READY', `Terminator v6.1 online! Brain: ${brain.isLlmReady ? 'Groq 2026' : 'heuristic'} | Say !start or !brain`, { priority: 0, dedup: false });
     }, 1500);
     runMainLoop();
   });
